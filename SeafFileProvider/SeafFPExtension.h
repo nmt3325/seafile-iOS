@@ -86,6 +86,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// one timer at a time.
 - (void)scheduleWorkingSetRecheckAt:(NSDate *)date;
 
+/// Fetches the first page of the signed-in account's activity log (throttled)
+/// so files touched on other devices update decoration.lastUsedDate and queue
+/// pending recent directories even when the main app has not run.
+- (void)refreshRecentActivitiesIfNeeded:(void (^)(BOOL updated))completion;
+
 @end
 
 NS_ASSUME_NONNULL_END

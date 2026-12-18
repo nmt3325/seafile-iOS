@@ -8,6 +8,7 @@
 #import <FileProvider/FileProvider.h>
 #import <os/lock.h>
 #import <stdatomic.h>
+#import <objc/runtime.h>
 #import "SeafFPStore.h"
 #import "SeafFPIdentifier.h"
 #import "SeafConstants.h"
@@ -999,9 +1000,20 @@ static NSArray<NSString *> *SeafFPActivityFingerprints(NSArray *events)
     return fingerprints;
 }
 
-/// The entries of a page, each tagged with its library and activity.
-static NSArray<NSDictionary *> *SeafFPActivityPageEntries(NSArray *events, NSArray<NSString *> *fingerprints)
+static NSString *SeafFPAccountEmail(SeafConnection *conn)
 {
+    NSString *email = SeafFPString(conn.email);
+    if (email) return email;
+    return SeafFPString(conn.username);
+}
+
+/// The entries of a page, each tagged with its library, activity, and whether
+/// the signed-in account authored the event (for Recents synchronization).
+static NSArray<NSDictionary *> *SeafFPActivityPageEntries(NSArray *events,
+                                                          NSArray<NSString *> *fingerprints,
+                                                          NSString * _Nullable accountEmail)
+{
+    NSString *trimmedAccount = [accountEmail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
     for (NSUInteger i = 0; i < events.count; i++) {
         NSDictionary *event = events[i];
@@ -1009,10 +1021,14 @@ static NSArray<NSDictionary *> *SeafFPActivityPageEntries(NSArray *events, NSArr
         NSString *repoId = SeafFPString(event[@"repo_id"]);
         NSString *hash = fingerprints[i];
         if (!repoId || hash.length == 0) continue;
+        NSString *author = [SeafFPString(event[@"author_email"]) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        BOOL isCurrentUser = (trimmedAccount.length > 0 && author.length > 0
+                              && [author caseInsensitiveCompare:trimmedAccount] == NSOrderedSame);
         for (NSDictionary *entry in SeafFPActivityEntries(event)) {
             NSMutableDictionary *tagged = [entry mutableCopy];
             tagged[SeafFPEntryRepoId] = repoId;
             tagged[SeafFPEntryActivityHash] = hash;
+            if (isCurrentUser) tagged[SeafFPEntryIsCurrentUser] = @YES;
             [entries addObject:tagged];
         }
     }
@@ -1039,7 +1055,7 @@ static NSString *const SeafFPPageNewest = @"newest";
 static NSString *const SeafFPPageOldest = @"oldest";
 static NSString *const SeafFPPageCount = @"count";
 
-static NSDictionary *SeafFPActivityPageDigest(NSArray *events)
+static NSDictionary *SeafFPActivityPageDigest(NSArray *events, NSString * _Nullable accountEmail)
 {
     NSArray<NSString *> *fingerprints = SeafFPActivityFingerprints(events);
     long long newest = 0, oldest = LLONG_MAX;
@@ -1051,7 +1067,7 @@ static NSDictionary *SeafFPActivityPageDigest(NSArray *events)
     }
     if (oldest == LLONG_MAX) oldest = 0;
     return @{SeafFPPageFingerprints: fingerprints,
-             SeafFPPageEntries: SeafFPActivityPageEntries(events, fingerprints),
+             SeafFPPageEntries: SeafFPActivityPageEntries(events, fingerprints, accountEmail),
              SeafFPPageNewest: @(newest),
              SeafFPPageOldest: @(oldest),
              SeafFPPageCount: @(events.count)};
@@ -1207,13 +1223,15 @@ static NSArray<NSDictionary *> *SeafFPEntriesWithoutUnindexedLockedRepos(NSArray
 /// Hashes a page off the main thread and continues on it with the digest,
 /// unless the run or the domain ended meanwhile.
 - (void)digestActivityPage:(NSArray *)events
+              accountEmail:(nullable NSString *)accountEmail
                      token:(NSString *)token
                     domain:(NSString *)domainId
                 generation:(uint64_t)generation
                 completion:(void (^)(NSDictionary *digest))completion
 {
+    NSString *emailCopy = [accountEmail copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSDictionary *digest = SeafFPActivityPageDigest(events);
+        NSDictionary *digest = SeafFPActivityPageDigest(events, emailCopy);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (![self isDomainActive:domainId generation:generation] || ![self isActivityRun:token currentOfDomain:domainId]) return;
             completion(digest);
@@ -1235,10 +1253,11 @@ static NSArray<NSDictionary *> *SeafFPEntriesWithoutUnindexedLockedRepos(NSArray
                     completion:^(NSArray *events, NSHTTPURLResponse *response, SeafConnection *connection) {
         [self requestActivityPage:page - 1 token:token connection:connection domain:domainId generation:generation
                         completion:^(NSArray *previous, NSHTTPURLResponse *probeResponse, SeafConnection *current) {
-            [self digestActivityPage:previous token:token domain:domainId generation:generation completion:^(NSDictionary *previousDigest) {
+            NSString *accountEmail = SeafFPAccountEmail(current);
+            [self digestActivityPage:previous accountEmail:accountEmail token:token domain:domainId generation:generation completion:^(NSDictionary *previousDigest) {
                 NSArray *saved = progress[@"lastPage"];
                 if (saved && [saved isEqual:previousDigest[SeafFPPageFingerprints]]) {
-                    [self digestActivityPage:events token:token domain:domainId generation:generation completion:^(NSDictionary *digest) {
+                    [self digestActivityPage:events accountEmail:accountEmail token:token domain:domainId generation:generation completion:^(NSDictionary *digest) {
                         [self handleActivityPage:digest page:page back:0 response:response progress:progress run:run
                                            token:token connection:current domain:domainId generation:generation];
                     }];
@@ -1263,7 +1282,7 @@ static NSArray<NSDictionary *> *SeafFPEntriesWithoutUnindexedLockedRepos(NSArray
 {
     [self requestActivityPage:page token:token connection:conn domain:domainId generation:generation
                     completion:^(NSArray *events, NSHTTPURLResponse *response, SeafConnection *connection) {
-        [self digestActivityPage:events token:token domain:domainId generation:generation completion:^(NSDictionary *digest) {
+        [self digestActivityPage:events accountEmail:SeafFPAccountEmail(connection) token:token domain:domainId generation:generation completion:^(NSDictionary *digest) {
             [self handleActivityPage:digest page:page back:back response:response progress:progress run:run
                                token:token connection:connection domain:domainId generation:generation];
         }];
@@ -1340,6 +1359,9 @@ static NSArray<NSDictionary *> *SeafFPEntriesWithoutUnindexedLockedRepos(NSArray
         if (![self isActivityRun:token currentOfDomain:domainId]) return;
         SeafFPWriteResult result = [store recordActivityEntries:SeafFPEntriesWithoutUnindexedLockedRepos(entries, locked, store)
                                                        progress:stored];
+        if (result == SeafFPWriteChanged && [store pendingWorkingSetSignalTicket] > 0) {
+            [self noteChangedConnection:weakConn];
+        }
         if (result != SeafFPWriteFailed && done) {
             // The scan reached the boundary: every rename it found can be
             // decided in order now (and expired verifications are dropped).
@@ -1360,6 +1382,7 @@ static NSArray<NSDictionary *> *SeafFPEntriesWithoutUnindexedLockedRepos(NSArray
             [self runDirectoryChecksForConnection:strongConn];
             if (done) {
                 [self endActivityRun:token ofDomain:domainId retry:NO];
+                [self syncRecentsBackfillForConnection:strongConn];
             } else if (run + 1 >= kSeafFPActivityPagesPerRun) {
                 [self endActivityRun:token ofDomain:domainId retry:NO];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kSeafFPActivityContinueDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1542,6 +1565,105 @@ static NSDate *SeafFPCheckRetryDate(NSInteger attempts)
             }
             finish();
         } skipped:finish];
+    }];
+}
+
+static const long long kSeafFPRecentsBackfillWindow = 30 * 24 * 3600;
+static const NSUInteger kSeafFPRecentsBackfillPageSize = 100;
+static const NSUInteger kSeafFPRecentsBackfillMaxPages = 10;
+static const void *kSeafFPRecentsBackfillKey = &kSeafFPRecentsBackfillKey;
+
+- (NSMutableSet<NSString *> *)recentsBackfillInFlight
+{
+    NSMutableSet<NSString *> *set = objc_getAssociatedObject(self, kSeafFPRecentsBackfillKey);
+    if (!set) {
+        set = [NSMutableSet set];
+        objc_setAssociatedObject(self, kSeafFPRecentsBackfillKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return set;
+}
+
+/// Main thread. One-time 30-day backfill of current-user file activities so
+/// Files' Recents view shows files touched on other devices over the last month.
+- (void)syncRecentsBackfillForConnection:(SeafConnection *)conn
+{
+    if (!conn || ![self canIndexActivitiesOfConnection:conn]) return;
+    NSString *accountEmail = SeafFPAccountEmail(conn);
+    if (accountEmail.length == 0) return;
+    NSString *domainId = [SeafFileProviderDomainManager domainIdentifierForConnection:conn];
+    if (domainId.length == 0) return;
+    NSMutableSet<NSString *> *inFlight = [self recentsBackfillInFlight];
+    if ([inFlight containsObject:domainId]) return;
+    uint64_t generation = [self generationForDomainId:domainId];
+    [inFlight addObject:domainId];
+    __weak SeafConnection *weakConn = conn;
+    [self enqueueForDomainId:domainId work:^(SeafFPStore *store) {
+        BOOL done = [store recentsBackfilled];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SeafConnection *strongConn = weakConn;
+            if (done || !strongConn || ![self isDomainActive:domainId generation:generation]) {
+                [[self recentsBackfillInFlight] removeObject:domainId];
+                return;
+            }
+            NSMutableArray<NSDictionary *> *collected = [NSMutableArray array];
+            [self fetchRecentsBackfillPage:1 collected:collected accountEmail:accountEmail
+                                connection:strongConn domain:domainId generation:generation];
+        });
+    }];
+}
+
+- (void)fetchRecentsBackfillPage:(NSUInteger)page
+                       collected:(NSMutableArray<NSDictionary *> *)collected
+                    accountEmail:(NSString *)accountEmail
+                      connection:(SeafConnection *)conn
+                          domain:(NSString *)domainId
+                      generation:(uint64_t)generation
+{
+    NSString *url = [NSString stringWithFormat:API_URL_V21"/activities/?page=%lu&per_page=%lu",
+                     (unsigned long)page, (unsigned long)kSeafFPRecentsBackfillPageSize];
+    __weak SeafConnection *weakConn = conn;
+    [conn sendRequest:url success:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SeafConnection *strongConn = weakConn;
+            if (!strongConn || ![self isDomainActive:domainId generation:generation]) {
+                [[self recentsBackfillInFlight] removeObject:domainId];
+                return;
+            }
+            NSArray *events = ([JSON isKindOfClass:[NSDictionary class]] && [JSON[@"events"] isKindOfClass:[NSArray class]])
+                ? JSON[@"events"] : @[];
+            long long oldest = 0;
+            NSArray<NSDictionary *> *pageEntries = SeafFPRecentFileActivityEntries(events, accountEmail, &oldest);
+            [collected addObjectsFromArray:pageEntries];
+            long long now = SeafFPResponseTime(response) ?: (long long)[NSDate date].timeIntervalSince1970;
+            BOOL reachedWindow = (events.count < kSeafFPRecentsBackfillPageSize)
+                || (page >= kSeafFPRecentsBackfillMaxPages)
+                || (oldest > 0 && oldest < now - kSeafFPRecentsBackfillWindow);
+            if (!reachedWindow) {
+                [self fetchRecentsBackfillPage:page + 1 collected:collected accountEmail:accountEmail
+                                    connection:strongConn domain:domainId generation:generation];
+                return;
+            }
+            NSSet<NSString *> *locked = [self lockedRepoIdsOfConnection:strongConn];
+            NSArray<NSDictionary *> *finalEntries = [collected copy];
+            [self enqueueForDomainId:domainId work:^(SeafFPStore *store) {
+                NSArray<NSDictionary *> *filtered = SeafFPEntriesWithoutUnindexedLockedRepos(finalEntries, locked, store);
+                SeafFPWriteResult res = [store recordRecentActivityEntries:filtered queueChecks:YES markBackfilled:YES];
+                if (res == SeafFPWriteChanged && [store pendingWorkingSetSignalTicket] > 0) {
+                    [self noteChangedConnection:weakConn];
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[self recentsBackfillInFlight] removeObject:domainId];
+                    SeafConnection *c = weakConn;
+                    if (c && [self isDomainActive:domainId generation:generation]) {
+                        [self runDirectoryChecksForConnection:c];
+                    }
+                });
+            }];
+        });
+    } failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[self recentsBackfillInFlight] removeObject:domainId];
+        });
     }];
 }
 

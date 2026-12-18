@@ -156,6 +156,8 @@ static NSMutableArray<NSString *> *gDeletedPaths;
 @end
 @interface SeafConnection : NSObject
 @property SeafRepos *rootFolder;
+@property NSString *email;
+@property NSString *username;
 - (SeafRepo *)getRepo:(NSString *)repoId;
 @end
 @implementation SeafConnection
@@ -187,6 +189,7 @@ static NSMutableArray<NSString *> *gDeletedPaths;
 @property NSDictionary<NSString *, id> *listingFailures;
 // Every listing asked of the server, in order.
 @property NSMutableArray<NSString *> *listedDirectories;
+@property NSDate *scheduledRecheckAt;
 - (SeafFPItem *)itemForRepositoryState:(NSDictionary *)state;
 - (void)scheduleWorkingSetRecheckAt:(NSDate *)date;
 - (void)noteSuccess;
@@ -223,9 +226,15 @@ static NSMutableArray<NSString *> *gDeletedPaths;
                 rename:(BOOL)rename completion:(void (^)(SeafFPRecord *, NSError *))completion;
 - (void)forgetSeafObjectsForRecord:(SeafFPRecord *)record;
 - (void)signalContainer:(NSString *)container;
+@property (nonatomic, copy) void (^refreshRecentActivitiesHook)(void (^)(BOOL));
 - (void)signalWorkingSet;
+- (void)refreshRecentActivitiesIfNeeded:(void (^)(BOOL updated))completion;
 @end
 @implementation TestExtension
+- (void)refreshRecentActivitiesIfNeeded:(void (^)(BOOL updated))completion {
+    if (self.refreshRecentActivitiesHook) { self.refreshRecentActivitiesHook(completion); return; }
+    if (completion) completion(NO);
+}
 - (NSError *)localAccessError { return nil; }
 - (NSError *)accessError { return nil; }
 - (SeafFPItem *)itemForRecord:(SeafFPRecord *)record { return [SeafFPItem itemForRecord:record repoEditable:[self isRepoEditable:record.repoId]]; }
@@ -247,7 +256,7 @@ static NSMutableArray<NSString *> *gDeletedPaths;
     SeafFPItem *i = [SeafFPItem itemForRepositoryMetadata:state];
     [i applyDecoration:[self.store decorationForItem:i.itemIdentifier]]; return i;
 }
-- (void)scheduleWorkingSetRecheckAt:(NSDate *)date {}
+- (void)scheduleWorkingSetRecheckAt:(NSDate *)date { self.scheduledRecheckAt = date; }
 - (void)noteSuccess {}
 - (void)noteError:(NSError *)error {}
 - (void)noteError:(NSError *)error aboutOneItem:(BOOL)aboutOneItem {}
@@ -3056,6 +3065,221 @@ static void missingDirectoryChecks(void) {
         [s close];
     }
 }
+
+static NSDictionary *authoredActivityEvent(NSString *repo, NSString *op, NSString *objType, NSString *path, long long time, NSString *author) {
+    NSMutableDictionary *d = [activityEvent(repo, op, objType, path, time) mutableCopy];
+    if (author) d[@"author_email"] = author;
+    return d;
+}
+
+static void recentsSyncRegressions(void) {
+    // 1. SeafFPItem metadataVersion folds decoration (lastUsedDate / favoriteRank / tagData)
+    //    without changing contentVersion, stays idempotent, and restores on nil decoration.
+    {
+        SeafFPRecord *rec = [SeafFPRecord new];
+        rec.uuid = @"u1"; rec.repoId = @"r"; rec.path = @"/report.pdf"; rec.name = @"report.pdf";
+        rec.isDir = NO; rec.oid = @"oid1"; rec.size = 1234; rec.mtime = 1700000000;
+        SeafFPItem *item = [SeafFPItem itemForRecord:rec repoEditable:YES];
+        NSData *origContent = [item.itemVersion.contentVersion copy];
+        NSData *origMeta = [item.itemVersion.metadataVersion copy];
+
+        SeafFPDecoration *dec1 = [SeafFPDecoration new];
+        dec1.itemIdentifier = item.itemIdentifier;
+        dec1.lastUsedDate = [NSDate dateWithTimeIntervalSince1970:1700001000];
+        [item applyDecoration:dec1];
+        NSData *meta1 = [item.itemVersion.metadataVersion copy];
+        CHECK([item.itemVersion.contentVersion isEqualToData:origContent]);
+        CHECK(![meta1 isEqualToData:origMeta]);
+        CHECK(item.lastUsedDate && (long long)item.lastUsedDate.timeIntervalSince1970 == 1700001000);
+
+        // Idempotent when re-applied
+        [item applyDecoration:dec1];
+        CHECK([item.itemVersion.metadataVersion isEqualToData:meta1]);
+
+        // Advancing lastUsedDate changes metadataVersion again, contentVersion untouched
+        SeafFPDecoration *dec2 = [SeafFPDecoration new];
+        dec2.itemIdentifier = item.itemIdentifier;
+        dec2.lastUsedDate = [NSDate dateWithTimeIntervalSince1970:1700002000];
+        [item applyDecoration:dec2];
+        CHECK([item.itemVersion.contentVersion isEqualToData:origContent]);
+        CHECK(![item.itemVersion.metadataVersion isEqualToData:meta1]);
+
+        // Clearing decoration restores original metadataVersion
+        [item applyDecoration:nil];
+        CHECK([item.itemVersion.metadataVersion isEqualToData:origMeta]);
+        CHECK([item.itemVersion.contentVersion isEqualToData:origContent]);
+    }
+
+    // 2. SeafFPCheckingEnumerator: refreshRecentActivitiesIfNeeded: -> pending recent container
+    //    checked in the same working-set pass -> file materialized with lastUsedDate & updated metadataVersion.
+    {
+        SeafFPStore *s = [[SeafFPStore alloc] initWithDomainIdentifier:@"recents-enum" error:nil];
+        SeafFPCheckingEnumerator *e = [SeafFPCheckingEnumerator new];
+        e.extension = enumerator(s, @"r").extension;
+        e.scanStartSeq = -1;
+        TestExtension *ext = e.extension;
+        ext.connection.rootFolder.items.firstObject.path = @"/";
+        [s applyRepositorySnapshot:[ext.connection.rootFolder fp_repositorySnapshot] complete:YES fromCache:NO requestStartSeq:s.currentSeq];
+        [s publishPendingRepositoryRecordsWithLimit:500];
+
+        SeafFile *file = [SeafFile new];
+        file.name = @"remote.txt"; file.path = @"/work/remote.txt"; file.oid = @"oidrem"; file.filesize = 55; file.mtime = 1700000500;
+        SeafFile *deepFile = [SeafFile new];
+        deepFile.name = @"notes.txt"; deepFile.path = @"/deep/sub/notes.txt"; deepFile.oid = @"oidnotes"; deepFile.filesize = 12; deepFile.mtime = 1700000600;
+        ext.liveListings = @{
+            @"r:/": @[checkFolder(@"/", @"work"), checkFolder(@"/", @"deep")],
+            @"r:/work": @[file],
+            @"r:/deep": @[checkFolder(@"/deep", @"sub")],
+            @"r:/deep/sub": @[deepFile],
+        };
+
+        // Initially only root repo is listed; /work and /deep are known but not listed yet.
+        NSString *repoId = [SeafFPIdentifier identifierForRepo:@"r"];
+        listContainer(e, repoId);
+        SeafFPRecord *workRec = [s recordForRepo:@"r" path:@"/work" includeDeleted:NO];
+        CHECK(workRec != nil);
+        [s publishPendingRepositoryRecordsWithLimit:500];
+        long long baselineSeq = s.currentSeq;
+
+        // Hook simulates extension-side /activities/ fetch discovering /work/remote.txt touched on another device.
+        __block NSUInteger refreshCalls = 0;
+        ext.refreshRecentActivitiesHook = ^(void (^done)(BOOL)) {
+            refreshCalls++;
+            SeafFPWriteResult res = [s recordRecentActivityEntries:@[
+                @{SeafFPEntryRepoId: @"r", SeafFPEntryPath: @"/work/remote.txt", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700009000), SeafFPEntryIsCurrentUser: @YES}
+            ] queueChecks:NO markBackfilled:NO];
+            done(res == SeafFPWriteChanged);
+        };
+
+        ext.listedDirectories = [NSMutableArray array];
+        ext.scheduledRecheckAt = nil;
+        TestObserver *obs = [TestObserver new];
+        [e enumerateWorkingSetChangesSinceSeq:baselineSeq observer:obs];
+        while (ext.connection.rootFolder.callbacks.count) {
+            void (^cb)(SeafDir *) = ext.connection.rootFolder.callbacks.firstObject;
+            [ext.connection.rootFolder.callbacks removeObjectAtIndex:0];
+            cb((SeafDir *)ext.connection.rootFolder);
+        }
+        CHECK(refreshCalls == 1);
+        CHECK([ext.listedDirectories containsObject:@"r:/work"]);
+        CHECK([s pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 0);
+
+        SeafFPItem *delivered = nil;
+        for (SeafFPItem *it in obs.updates.allValues) {
+            if ([it.filename isEqualToString:@"remote.txt"]) delivered = it;
+        }
+        CHECK(delivered != nil);
+        CHECK(delivered.lastUsedDate != nil && (long long)delivered.lastUsedDate.timeIntervalSince1970 == 1700009000);
+        // Verify metadataVersion reflects lastUsedDate (differs from undecorated item)
+        SeafFPRecord *remRec = [s recordForRepo:@"r" path:@"/work/remote.txt" includeDeleted:NO];
+        SeafFPItem *plain = [SeafFPItem itemForRecord:remRec repoEditable:YES];
+        CHECK(![delivered.itemVersion.metadataVersion isEqualToData:plain.itemVersion.metadataVersion]);
+        CHECK([delivered.itemVersion.contentVersion isEqualToData:plain.itemVersion.contentVersion]);
+
+        // Multi-hop unvisited path (/deep/sub/notes.txt): Pass 1 lists /deep
+        // (discovering /deep/sub) and schedules a follow-up recheck; Pass 2 lists
+        // /deep/sub, delivers notes.txt with lastUsedDate, and stops rechecking.
+        long long seqAfterFirst = s.currentSeq;
+        ext.listedDirectories = [NSMutableArray array];
+        ext.scheduledRecheckAt = nil;
+        ext.refreshRecentActivitiesHook = ^(void (^done)(BOOL)) {
+            SeafFPWriteResult res = [s recordRecentActivityEntries:@[
+                @{SeafFPEntryRepoId: @"r", SeafFPEntryPath: @"/deep/sub/notes.txt", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700009500), SeafFPEntryIsCurrentUser: @YES}
+            ] queueChecks:NO markBackfilled:NO];
+            done(res == SeafFPWriteChanged);
+        };
+        TestObserver *obs1 = [TestObserver new];
+        [e enumerateWorkingSetChangesSinceSeq:seqAfterFirst observer:obs1];
+        while (ext.connection.rootFolder.callbacks.count) {
+            void (^cb)(SeafDir *) = ext.connection.rootFolder.callbacks.firstObject;
+            [ext.connection.rootFolder.callbacks removeObjectAtIndex:0];
+            cb((SeafDir *)ext.connection.rootFolder);
+        }
+        CHECK([ext.listedDirectories containsObject:@"r:/deep"]);
+        CHECK(ext.scheduledRecheckAt != nil);
+
+        long long seqAfterSecond = s.currentSeq;
+        ext.listedDirectories = [NSMutableArray array];
+        ext.scheduledRecheckAt = nil;
+        ext.refreshRecentActivitiesHook = ^(void (^done)(BOOL)) { done(NO); };
+        TestObserver *obs2 = [TestObserver new];
+        [e enumerateWorkingSetChangesSinceSeq:seqAfterSecond observer:obs2];
+        while (ext.connection.rootFolder.callbacks.count) {
+            void (^cb)(SeafDir *) = ext.connection.rootFolder.callbacks.firstObject;
+            [ext.connection.rootFolder.callbacks removeObjectAtIndex:0];
+            cb((SeafDir *)ext.connection.rootFolder);
+        }
+        CHECK([ext.listedDirectories containsObject:@"r:/deep/sub"]);
+        CHECK([s pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 0);
+        CHECK(ext.scheduledRecheckAt == nil);
+        SeafFPItem *deliveredDeep = nil;
+        for (SeafFPItem *it in obs2.updates.allValues) {
+            if ([it.filename isEqualToString:@"notes.txt"]) deliveredDeep = it;
+        }
+        CHECK(deliveredDeep != nil);
+        CHECK(deliveredDeep.lastUsedDate != nil && (long long)deliveredDeep.lastUsedDate.timeIntervalSince1970 == 1700009500);
+        [s close];
+    }
+
+    // 3. ProbeIndexer: activity sync stamps current-user lastUsedDate, ignores other users,
+    //    and runs one-time 30-day backfill (not repeated on second sync).
+    {
+        SeafFPStore *s = [[SeafFPStore alloc] initWithDomainIdentifier:@"recents-indexer" error:nil];
+        [s applyRepositorySnapshot:@[repoInfo(@"r", @"Library", YES)] complete:YES fromCache:NO requestStartSeq:s.currentSeq];
+        [s applyDirectoryListingOfRepo:@"r" directoryPath:@"/"
+                               entries:@[@{SeafFPEntryName: @"indexed.txt", SeafFPEntryIsDir: @NO, SeafFPEntryOid: @"o1", SeafFPEntrySize: @10, SeafFPEntryMtime: @100},
+                                         @{SeafFPEntryName: @"old.txt", SeafFPEntryIsDir: @NO, SeafFPEntryOid: @"o2", SeafFPEntrySize: @10, SeafFPEntryMtime: @100},
+                                         @{SeafFPEntryName: @"other.txt", SeafFPEntryIsDir: @NO, SeafFPEntryOid: @"o3", SeafFPEntrySize: @10, SeafFPEntryMtime: @100}]
+                       requestStartSeq:s.currentSeq];
+        ProbeIndexer *indexer = [ProbeIndexer new];
+        indexer.activityStore = s;
+        [indexer.lockedRepos addObject:@"r"]; // keep directory checks queued rather than executing network listing
+        SeafConnection *connection = [SeafConnection new];
+        connection.email = @"me@example.com";
+
+        long long now = 1793671200; // matches stub server Date header
+        long long day = 24 * 3600;
+        gLog = [@[
+            authoredActivityEvent(@"r", @"edit", @"file", @"/indexed.txt", now - 3600, @"ME@example.com"),
+            authoredActivityEvent(@"r", @"edit", @"file", @"/other.txt", now - 1800, @"someone@example.com"),
+            // 15 days ago: outside the 7-day initial scan, inside the 30-day Recents backfill!
+            authoredActivityEvent(@"r", @"edit", @"file", @"/old.txt", now - 15 * day, @"me@example.com"),
+            authoredActivityEvent(@"r", @"create", @"file", @"/deep/unindexed.txt", now - 16 * day, @"me@example.com"),
+        ] mutableCopy];
+
+        gActivityRequests = 0;
+        CHECK(![s recentsBackfilled]);
+        [indexer syncActivitiesForConnection:connection force:YES];
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+        do { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false); }
+        while ((!indexer.idle || [indexer recentsBackfillInFlight].count > 0) && [deadline timeIntervalSinceNow] > 0);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+
+        CHECK([s recentsBackfilled]);
+        SeafFPRecord *idxRec = [s recordForRepo:@"r" path:@"/indexed.txt" includeDeleted:NO];
+        SeafFPRecord *oldRec = [s recordForRepo:@"r" path:@"/old.txt" includeDeleted:NO];
+        SeafFPRecord *othRec = [s recordForRepo:@"r" path:@"/other.txt" includeDeleted:NO];
+        CHECK((long long)[s decorationForItem:idxRec.itemIdentifier].lastUsedDate.timeIntervalSince1970 == now - 3600);
+        CHECK((long long)[s decorationForItem:oldRec.itemIdentifier].lastUsedDate.timeIntervalSince1970 == now - 15 * day);
+        CHECK([s decorationForItem:othRec.itemIdentifier].lastUsedDate == nil);
+        // Unindexed file from 16 days ago recorded as pending recent + queued directory check
+        CHECK([[s activityRecheckDirectoryPathsOfRepo:@"r"] containsObject:@"/deep"]);
+        CHECK([s pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 1);
+
+        // Second sync must NOT re-run the 30-day backfill (only 1 page for incremental activity check)
+        gActivityRequests = 0;
+        [indexer syncActivitiesForConnection:connection force:YES];
+        deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+        do { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false); }
+        while ((!indexer.idle || [indexer recentsBackfillInFlight].count > 0) && [deadline timeIntervalSinceNow] > 0);
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+        CHECK(gActivityRequests == 1);
+        [s close];
+    }
+}
+
 '''
 main = r'''
 int main(void) { @autoreleasepool {
@@ -3070,7 +3294,7 @@ int main(void) { @autoreleasepool {
     moveRequestDefinitivelyRejected(); lostMoveResponse(); modifyAfterRecoveringRename();
     lostConflictRenameResponse(); acknowledgedMoveWithExistingDuplicate(); unacknowledgedMoveDoesNotReplay(); pendingMoveRecoveryRegressions();
     unsettledMoveAbandonedAfterGrace(); unsettledMovePreservesUnverifiedFiles(); expiredMoveDecidesByVersion();
-    moveAdoptsFreshContents(); activityPageEdgeCases(); repositoryRestoredDuringWorkingSetChecks(); missingDirectoryChecks();
+    moveAdoptsFreshContents(); activityPageEdgeCases(); repositoryRestoredDuringWorkingSetChecks(); missingDirectoryChecks(); recentsSyncRegressions();
     [[NSFileManager defaultManager] removeItemAtPath:gTestDir error:nil];
     NSLog(@"RESULT: public indexing regressions %d passed, %d failed",passes,failures);
     return failures?1:0;

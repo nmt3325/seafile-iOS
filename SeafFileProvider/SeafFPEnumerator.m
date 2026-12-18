@@ -539,10 +539,6 @@ static SeafFPListingFailure SeafFPListingFailureOf(SeafFPContainerLoad *load, NS
 
     NSString *previousAnchor = [store anchorForContainer:containerIdentifier];
     NSSet<NSString *> *previous = [NSSet setWithArray:[store snapshotForContainer:containerIdentifier]];
-    NSMutableDictionary<NSString *, SeafFPDecoration *> *decorations = [NSMutableDictionary dictionary];
-    for (SeafFPDecoration *decoration in [store allDecorations]) {
-        decorations[decoration.itemIdentifier] = decoration;
-    }
     NSArray<SeafBase *> *entries = [dir.items copy];
 
     // The same store method as the main app's listings: cached listings only
@@ -569,6 +565,13 @@ static SeafFPListingFailure SeafFPListingFailureOf(SeafFPContainerLoad *load, NS
     // flight): answer from the store and keep the old anchor, like a cache hit,
     // so the next enumeration lists the directory again.
     if (!fromCache && result == SeafFPWriteFailed) fromCache = YES;
+
+    // Read decorations after applyDirectoryListingOfRepo: so any pending
+    // recent-file timestamps consumed by this listing are reflected immediately.
+    NSMutableDictionary<NSString *, SeafFPDecoration *> *decorations = [NSMutableDictionary dictionary];
+    for (SeafFPDecoration *decoration in [store allDecorations]) {
+        decorations[decoration.itemIdentifier] = decoration;
+    }
 
     NSMutableArray<SeafFPItem *> *items = [NSMutableArray array];
     NSMutableArray<SeafFPItem *> *updated = [NSMutableArray array];
@@ -809,6 +812,17 @@ static SeafFPListingFailure SeafFPListingFailureOf(SeafFPContainerLoad *load, NS
                 break;
         }
     }
+    // Include parent directories of unindexed files touched by the signed-in
+    // account on other devices so a working-set pass materializes them into
+    // Files' Recents view even before the user browses those folders.
+    NSMutableSet<NSString *> *visibleRepos = [NSMutableSet set];
+    for (NSString *repoId in states) {
+        if ([states[repoId][@"availability"] isEqual:@"visible"]) [visibleRepos addObject:repoId];
+    }
+    for (NSString *container in [store pendingRecentContainerIdentifiersForVisibleRepos:visibleRepos
+                                                                                  limit:kSeafFPWorkingSetDirectoryChecksPerPass]) {
+        [containers addObject:container];
+    }
     NSArray<NSString *> *due = [self.extension.checkSchedule containersToCheckAmong:containers
                                                                           checkedAt:[store enumeratedAtByContainer]
                                                                                 now:[NSDate date]
@@ -961,20 +975,12 @@ static BOOL SeafFPFailureStopsPass(SeafFPListingFailure failure, NSError *error)
     SeafFPPublicationBatch *waiting = [store publicationBatchAfterSequence:known limit:kSeafFPWorkingSetChangesPerPass];
     if (!waiting) { [observer finishEnumeratingWithError:[SeafFPErrors cannotSynchronize]]; return; }
     BOOL localChanges = waiting.records.count || waiting.repositoryEvents.count || waiting.decorationIdentifiers.count || [store hasPendingRepositoryPublications];
-    NSDate *recheckAt = nil;
     SeafFPCheckSchedule *schedule = self.extension.checkSchedule;
-    // Already-committed metadata must reach the system without waiting for network IO.
-    NSArray<NSString *> *containers = @[];
-    if (!localChanges) {
-        // After a pass the server did not answer, the passes that follow list
-        // nothing until the wait is over (any fresh listing ends it early).
-        recheckAt = [schedule passBlockedUntilAt:[NSDate date]];
-        if (!recheckAt) containers = [self workingSetContainersToCheckRecheckAt:&recheckAt];
-    }
     SeafFPCheckPass *pass = [SeafFPCheckPass new];
     pass.changes = changes;
     NSDate *deadline = pass.deadline;
     __weak typeof(self) weakSelf = self;
+    void (^runPass)(NSArray<NSString *> *, NSDate *) = ^(NSArray<NSString *> *containers, NSDate *recheckAt) {
     // Directories are re-listed first so every row they touch (including
     // tombstoned subtrees) is still above the anchor when the changes are read.
     [self checkContainers:containers index:0 pass:pass completion:^{
@@ -1081,6 +1087,31 @@ static BOOL SeafFPFailureStopsPass(SeafFPListingFailure failure, NSError *error)
         if ([deadline timeIntervalSinceNow] <= 0) {
             nextPass = [NSDate date];
         }
+        // Unindexed recent files deeper than one unlisted directory advance
+        // one ancestor level per pass; schedule another pass when a newly
+        // uncovered pending container is due or waiting on its cooldown.
+        if (!nextPass && !pass.aborted && !moreComing && repoIds.count > 0) {
+            NSArray<NSString *> *remaining = [store pendingRecentContainerIdentifiersForVisibleRepos:repoIds
+                                                                                               limit:kSeafFPWorkingSetDirectoryChecksPerPass];
+            if (remaining.count > 0) {
+                NSMutableSet<NSString *> *nextPending = [NSMutableSet setWithArray:remaining];
+                [nextPending minusSet:[NSSet setWithArray:containers]];
+                if (nextPending.count > 0) {
+                    NSDate *pendingRecheck = nil;
+                    NSArray<NSString *> *duePending = [schedule containersToCheckAmong:nextPending
+                                                                             checkedAt:[store enumeratedAtByContainer]
+                                                                                   now:[NSDate date]
+                                                                                 limit:1
+                                                                              interval:kSeafFPWorkingSetRecheckInterval
+                                                                             recheckAt:&pendingRecheck];
+                    if (duePending.count > 0) {
+                        nextPass = [NSDate date];
+                    } else if (pendingRecheck) {
+                        nextPass = pendingRecheck;
+                    }
+                }
+            }
+        }
         // The server did not answer: not "due now" but after a wait that
         // grows, or the pass repeats once a second for as long as it is down.
         if (pass.aborted) {
@@ -1089,6 +1120,30 @@ static BOOL SeafFPFailureStopsPass(SeafFPListingFailure failure, NSError *error)
         if (nextPass && !moreComing) {
             [strongSelf.extension scheduleWorkingSetRecheckAt:nextPass];
         }
+    }];
+    };
+
+    // Already-committed metadata must reach the system without waiting for network IO.
+    if (localChanges) {
+        runPass(@[], nil);
+        return;
+    }
+    // After a pass the server did not answer, the passes that follow list
+    // nothing until the wait is over (any fresh listing ends it early).
+    NSDate *blockedUntil = [schedule passBlockedUntilAt:[NSDate date]];
+    if (blockedUntil) {
+        runPass(@[], blockedUntil);
+        return;
+    }
+    [self.extension refreshRecentActivitiesIfNeeded:^(BOOL updated) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf) {
+            [observer finishEnumeratingWithError:[SeafFPErrors cannotSynchronize]];
+            return;
+        }
+        NSDate *recheckAt = nil;
+        NSArray<NSString *> *containers = [strongSelf workingSetContainersToCheckRecheckAt:&recheckAt];
+        runPass(containers, recheckAt);
     }];
 }
 

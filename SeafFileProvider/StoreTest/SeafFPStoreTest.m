@@ -2049,6 +2049,154 @@ int main(void) {
         CHECK(digested.length == 40 && [digested isEqualToData:[[SeafFPIdentifier sha1Hex:longName] dataUsingEncoding:NSUTF8StringEncoding]], @"long component digested (%lu)", (unsigned long)digested.length);
         CHECK(![digested isEqualToData:[SeafFPIdentifier versionComponentData:[longName stringByAppendingString:@"2"]]], @"digest still distinguishes versions");
 
+
+        // --- Cross-device Recents synchronization (lastUsedDate & fp_pending_recent) ---
+        {
+            // 1. SeafFPRecentFileActivityEntries filtering and oldest timestamp tracking
+            NSArray *rawEvents = @[
+                @{@"author_email": @" ME@Example.com ", @"op_type": @"edit", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/docs/report.pdf", @"time": @"2026-04-01T10:00:00+00:00"},
+                @{@"author_email": @"other@example.com", @"op_type": @"edit", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/docs/other.pdf", @"time": @"2026-03-31T10:00:00+00:00"},
+                @{@"author_email": @"me@example.com", @"op_type": @"delete", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/docs/gone.pdf", @"time": @"2026-03-30T10:00:00+00:00"},
+                @{@"author_email": @"me@example.com", @"op_type": @"create", @"obj_type": @"dir",
+                  @"repo_id": @"r1", @"path": @"/docs/folder", @"time": @"2026-03-29T10:00:00+00:00"},
+                @{@"author_email": @"me@example.com", @"op_type": @"create", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/docs/notes(draft).md", @"time": @"2026-03-28T10:00:00+00:00"},
+                @{@"author_email": @"me@example.com", @"op_type": @"publish", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/docs/published(draft).md", @"time": @"2026-03-27T10:00:00+00:00"},
+                @{@"author_email": @"me@example.com", @"op_type": @"batch_create", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"details": @[@{@"path": @"/batch/a.txt", @"obj_type": @"file"}, @{@"path": @"/batch/sub", @"obj_type": @"dir"}],
+                  @"time": @"2026-03-26T10:00:00+00:00"},
+                @{@"author_email": @"other@example.com", @"op_type": @"create", @"obj_type": @"file",
+                  @"repo_id": @"r1", @"path": @"/oldest.txt", @"time": @"2026-03-20T00:00:00+00:00"},
+            ];
+            long long oldest = 0;
+            NSArray<NSDictionary *> *parsed = SeafFPRecentFileActivityEntries(rawEvents, @"me@example.com", &oldest);
+            CHECK(parsed.count == 3, @"expected 3 current-user file touches, got %lu", (unsigned long)parsed.count);
+            CHECK(eq(parsed[0][SeafFPEntryPath], @"/docs/report.pdf"), @"first parsed path");
+            CHECK(eq(parsed[1][SeafFPEntryPath], @"/docs/published(draft).md"), @"publish draft allowed");
+            CHECK(eq(parsed[2][SeafFPEntryPath], @"/batch/a.txt"), @"batch_create file extracted");
+            CHECK([parsed[0][SeafFPEntryIsCurrentUser] boolValue], @"tagged current user");
+            CHECK(oldest > 0 && oldest < [parsed[2][SeafFPEntryMtime] longLongValue], @"oldest tracks all events including other users");
+
+            // 2. Store: indexed live file gets lastUsedDate monotonically & bumps seq/signal
+            SeafFPStore *rs = [[SeafFPStore alloc] initWithDomainIdentifier:@"recents-sync-store" error:nil];
+            CHECK(rs != nil, @"open recents store");
+            CHECK(![rs recentsBackfilled], @"not backfilled initially");
+            [rs applyRepositorySnapshot:@[@{@"id": @"r1", @"name": @"Work", @"editable": @YES, @"locked": @NO}]
+                               complete:YES fromCache:NO requestStartSeq:0];
+            [rs applyDirectoryListingOfRepo:@"r1" directoryPath:@"/"
+                                    entries:@[LE(@"live.txt", NO, @"oid1", 10, 100), LE(@"docs", YES, @"oidd", -1, 100)]
+                            requestStartSeq:rs.currentSeq];
+            SeafFPRecord *liveRec = [rs recordForRepo:@"r1" path:@"/live.txt" includeDeleted:NO];
+            CHECK(liveRec != nil, @"live.txt indexed");
+            long long seqBefore = rs.currentSeq;
+            [rs completeWorkingSetSignalTicket:[rs pendingWorkingSetSignalTicket]];
+            CHECK([rs pendingWorkingSetSignalTicket] == 0, @"signal ticket cleared");
+
+            // Other user's event must NOT set lastUsedDate
+            NSMutableDictionary *otherAct = [AE(SeafFPActivityOpEdit, @"/live.txt", nil, NO, 1700001000) mutableCopy];
+            otherAct[SeafFPEntryRepoId] = @"r1";
+            otherAct[SeafFPEntryActivityHash] = @"h-other";
+            CHECK([rs recordActivityEntries:@[otherAct] progress:nil] != SeafFPWriteFailed, @"other activity ok");
+            CHECK([rs decorationForItem:liveRec.itemIdentifier].lastUsedDate == nil, @"other user does not set lastUsedDate");
+
+            // Current user's event advances lastUsedDate, bumps seq, and requests working-set signal
+            NSMutableDictionary *myAct = [AE(SeafFPActivityOpEdit, @"/live.txt", nil, NO, 1700002000) mutableCopy];
+            myAct[SeafFPEntryRepoId] = @"r1";
+            myAct[SeafFPEntryActivityHash] = @"h-me-1";
+            myAct[SeafFPEntryIsCurrentUser] = @YES;
+            CHECK([rs recordActivityEntries:@[myAct] progress:nil] == SeafFPWriteChanged, @"current user activity changed");
+            SeafFPDecoration *dec1 = [rs decorationForItem:liveRec.itemIdentifier];
+            CHECK(dec1.lastUsedDate != nil && (long long)dec1.lastUsedDate.timeIntervalSince1970 == 1700002000, @"lastUsedDate set");
+            CHECK(rs.currentSeq > seqBefore, @"seq bumped for working set");
+            CHECK([rs pendingWorkingSetSignalTicket] > 0, @"working set signal requested");
+            SeafFPPublicationBatch *batch = [rs publicationBatchAfterSequence:seqBefore limit:20];
+            BOOL sawLive = NO;
+            for (SeafFPRecord *r in batch.records) {
+                if (eq(r.itemIdentifier, liveRec.itemIdentifier)) sawLive = YES;
+            }
+            CHECK(sawLive, @"live.txt surfaced in working-set publication batch");
+
+            // Older event must NOT regress lastUsedDate, bump item seq, or request signal
+            long long liveSeqAfterFirst = [rs recordForRepo:@"r1" path:@"/live.txt" includeDeleted:NO].seq;
+            [rs completeWorkingSetSignalTicket:[rs pendingWorkingSetSignalTicket]];
+            NSMutableDictionary *olderAct = [AE(SeafFPActivityOpEdit, @"/live.txt", nil, NO, 1700001500) mutableCopy];
+            olderAct[SeafFPEntryRepoId] = @"r1";
+            olderAct[SeafFPEntryActivityHash] = @"h-me-older";
+            olderAct[SeafFPEntryIsCurrentUser] = @YES;
+            [rs recordActivityEntries:@[olderAct] progress:nil];
+            SeafFPDecoration *dec2 = [rs decorationForItem:liveRec.itemIdentifier];
+            CHECK((long long)dec2.lastUsedDate.timeIntervalSince1970 == 1700002000, @"lastUsedDate monotonic");
+            CHECK([rs recordForRepo:@"r1" path:@"/live.txt" includeDeleted:NO].seq == liveSeqAfterFirst, @"no spurious item seq bump for older event");
+            CHECK([rs pendingWorkingSetSignalTicket] == 0, @"no spurious signal for older event");
+            long long seqBeforeNoopRecent = rs.currentSeq;
+            CHECK([rs recordRecentActivityEntries:@[olderAct] queueChecks:NO markBackfilled:NO] == SeafFPWriteUnchanged, @"older recent-only write is no-op");
+            CHECK(rs.currentSeq == seqBeforeNoopRecent, @"no store seq bump for no-op recent write");
+
+            // 3. Pending recent for unindexed files: nearest ancestor resolution, consumption, and pruning
+            SeafFPRecord *docsRec = [rs recordForRepo:@"r1" path:@"/docs" includeDeleted:NO];
+            CHECK(docsRec != nil, @"/docs dir exists");
+            NSArray *recentEntries = @[
+                @{SeafFPEntryRepoId: @"r1", SeafFPEntryPath: @"/docs/new.pdf", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700003000), SeafFPEntryIsCurrentUser: @YES},
+                @{SeafFPEntryRepoId: @"r1", SeafFPEntryPath: @"/docs/ghost.pdf", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700002900), SeafFPEntryIsCurrentUser: @YES},
+                @{SeafFPEntryRepoId: @"r1", SeafFPEntryPath: @"/docs/gone_sub/deep.pdf", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700002800), SeafFPEntryIsCurrentUser: @YES},
+                @{SeafFPEntryRepoId: @"r1", SeafFPEntryPath: @"/docs/sparse.pdf", SeafFPEntryIsDir: @NO,
+                  SeafFPEntryMtime: @(1700002700), SeafFPEntryIsCurrentUser: @YES},
+            ];
+            CHECK([rs recordRecentActivityEntries:recentEntries queueChecks:NO markBackfilled:YES] == SeafFPWriteChanged, @"recorded pending recents");
+            CHECK([rs recentsBackfilled], @"markBackfilled persisted");
+
+            NSArray<NSString *> *pendingContainers = [rs pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10];
+            CHECK(pendingContainers.count == 1 && eq(pendingContainers[0], docsRec.itemIdentifier),
+                  @"nearest live ancestor is /docs (%@)", pendingContainers);
+            NSArray<NSString *> *excludedContainers = [rs pendingRecentContainerIdentifiersForVisibleRepos:[NSSet setWithObject:@"r2"] limit:10];
+            CHECK(excludedContainers.count == 0, @"excluded repo filtered out");
+
+            // Sparse indexing consumes pending recent for /docs/sparse.pdf
+            CHECK([rs applySparseEntriesOfRepo:@"r1" entries:@[SE(@"/docs/sparse.pdf", NO, @"oidsp", 42, 100)] allowRevive:YES], @"sparse entry applied");
+            SeafFPRecord *sparseRec = [rs recordForRepo:@"r1" path:@"/docs/sparse.pdf" includeDeleted:NO];
+            CHECK(sparseRec != nil && (long long)[rs decorationForItem:sparseRec.itemIdentifier].lastUsedDate.timeIntervalSince1970 == 1700002700,
+                  @"sparse entry consumed fp_pending_recent");
+
+            // Cached listing (requestStartSeq == -1) consumes present file but does NOT prune absent files
+            [rs applyDirectoryListingOfRepo:@"r1" directoryPath:@"/docs"
+                                    entries:@[LE(@"new.pdf", NO, @"oidnew", 20, 100)]
+                            requestStartSeq:-1];
+            SeafFPRecord *newRec = [rs recordForRepo:@"r1" path:@"/docs/new.pdf" includeDeleted:NO];
+            CHECK(newRec != nil && (long long)[rs decorationForItem:newRec.itemIdentifier].lastUsedDate.timeIntervalSince1970 == 1700003000,
+                  @"cached listing still stamped lastUsedDate on present file");
+            CHECK([rs pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 1,
+                  @"cached listing did not prune absent ghost/deep pending entries");
+
+            // Fresh listing (requestStartSeq == currentSeq) prunes absent direct & missing-ancestor deeper entries
+            long long freshSeq = rs.currentSeq;
+            [rs applyDirectoryListingOfRepo:@"r1" directoryPath:@"/docs"
+                                    entries:@[LE(@"new.pdf", NO, @"oidnew", 20, 100)]
+                            requestStartSeq:freshSeq];
+            CHECK([rs pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 0,
+                  @"fresh listing pruned stale direct & deeper pending entries");
+
+            // Newer pending entry arriving after requestStartSeq is NOT pruned by an older fresh listing
+            long long staleReqSeq = rs.currentSeq;
+            NSArray *raced = @[@{SeafFPEntryRepoId: @"r1", SeafFPEntryPath: @"/docs/raced.pdf",
+                                 SeafFPEntryIsDir: @NO, SeafFPEntryMtime: @(1700004000),
+                                 SeafFPEntryIsCurrentUser: @YES}];
+            CHECK([rs recordRecentActivityEntries:raced queueChecks:NO markBackfilled:NO] == SeafFPWriteChanged, @"raced pending added");
+            [rs applyDirectoryListingOfRepo:@"r1" directoryPath:@"/docs"
+                                    entries:@[LE(@"new.pdf", NO, @"oidnew", 20, 100)]
+                            requestStartSeq:staleReqSeq];
+            CHECK([rs pendingRecentContainerIdentifiersForVisibleRepos:nil limit:10].count == 1,
+                  @"in-flight listing did not prune newer pending entry");
+
+            [rs close];
+        }
+
         [[NSFileManager defaultManager] removeItemAtPath:gTestDir error:nil];
         NSLog(@"RESULT: %d passed, %d failed", passes, failures);
         return failures == 0 ? 0 : 1;

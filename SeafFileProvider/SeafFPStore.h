@@ -420,6 +420,17 @@ extern NSString * const SeafFPEntryOp;        // NSString, one of the values bel
 extern NSString * const SeafFPEntryOldPath;   // NSString, full path before a move / rename
 extern NSString * const SeafFPEntryRepoId;    // NSString, the entry's library
 extern NSString * const SeafFPEntryActivityHash;   // NSString, identifies the activity the entry came from
+extern NSString * const SeafFPEntryIsCurrentUser;  // NSNumber (BOOL), YES when authored by the signed-in account
+
+/// Extracts recent-file activity entries authored by `accountEmail` (case-insensitive)
+/// from raw `/api/v2.1/activities/` JSON events. Only non-delete file events are
+/// returned, tagged with SeafFPEntryRepoId, SeafFPEntryOp, SeafFPEntryPath,
+/// SeafFPEntryMtime, SeafFPEntryIsDir (@NO) and SeafFPEntryIsCurrentUser (@YES).
+/// When `outOldestTime` is non-NULL, writes the oldest readable event timestamp
+/// across all events in the page (0 when none could be parsed).
+FOUNDATION_EXPORT NSArray<NSDictionary *> *SeafFPRecentFileActivityEntries(NSArray *events,
+                                                                           NSString * _Nullable accountEmail,
+                                                                           long long * _Nullable outOldestTime);
 extern NSString * const SeafFPActivityOpCreate;   // create, recover, restore, publish
 extern NSString * const SeafFPActivityOpEdit;
 extern NSString * const SeafFPActivityOpDelete;
@@ -434,6 +445,22 @@ extern NSString * const SeafFPActivityOpMove;     // move and rename (same libra
 /// is stored in the same transaction; its `boundary` prunes seen activities.
 /// Changed when at least one entry was recorded.
 - (SeafFPWriteResult)recordActivityEntries:(NSArray<NSDictionary *> *)entries progress:(nullable NSDictionary *)progress;
+/// Records current-user recent-file activity timestamps. Already-indexed live
+/// files have their decoration.lastUsedDate advanced monotonically and their
+/// working-set sequence bumped; unindexed files are remembered in
+/// fp_pending_recent until their parent directory is listed. When `queueChecks`
+/// is YES, also queues main-app directory checks for unindexed parent dirs.
+/// When `markBackfilled` is YES, records that the initial recents backfill ran.
+- (SeafFPWriteResult)recordRecentActivityEntries:(NSArray<NSDictionary *> *)entries
+                                     queueChecks:(BOOL)queueChecks
+                                  markBackfilled:(BOOL)markBackfilled;
+/// YES once the one-time recents backfill has completed for this store.
+- (BOOL)recentsBackfilled;
+/// Container identifiers (r:<repoId> or i:<uuid>) that should be listed to
+/// materialize pending recent files, ordered by newest event time first.
+/// Skips libraries in `excludedRepoIds`.
+- (NSArray<NSString *> *)pendingRecentContainerIdentifiersForVisibleRepos:(nullable NSSet<NSString *> *)visibleRepoIds
+                                                                    limit:(NSUInteger)limit;
 /// The progress last stored by recordActivityEntries:progress:; empty when
 /// none, nil when it cannot be read.
 - (nullable NSDictionary *)activityProgress;

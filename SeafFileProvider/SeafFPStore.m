@@ -38,6 +38,7 @@ NSString * const SeafFPEntryOp = @"op";
 NSString * const SeafFPEntryOldPath = @"oldPath";
 NSString * const SeafFPEntryRepoId = @"repoId";
 NSString * const SeafFPEntryActivityHash = @"activityHash";
+NSString * const SeafFPEntryIsCurrentUser = @"isCurrentUser";
 static NSString *SeafFPMoveRecoveryKey(NSString *uuid);
 static NSString *SeafFPMoveDestinationKey(NSString *repoId, NSString *path);
 
@@ -608,6 +609,12 @@ static BOOL SeafFPResultIsCorruption(int rc)
           "repo_id TEXT NOT NULL, path TEXT NOT NULL, event_time INTEGER NOT NULL, PRIMARY KEY(repo_id, path))"),
         @"CREATE INDEX IF NOT EXISTS idx_replacement_time ON fp_path_replacement(event_time)",
         @"CREATE TABLE IF NOT EXISTS fp_activity_seen (hash TEXT PRIMARY KEY, event_time INTEGER NOT NULL)",
+        // Current-user recent-file activities for paths not indexed yet. Consumed
+        // when the parent directory is listed, stamping decoration.lastUsedDate.
+        (@"CREATE TABLE IF NOT EXISTS fp_pending_recent ("
+          "repo_id TEXT NOT NULL, path TEXT NOT NULL, dir_path TEXT NOT NULL,"
+          "event_time INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(repo_id, path))"),
+        @"CREATE INDEX IF NOT EXISTS idx_pending_recent_dir ON fp_pending_recent(repo_id, dir_path)",
     ];
     // No transaction around the DDL: on an existing store every statement here
     // is a no-op that needs no write lock, and taking one on every open would
@@ -913,7 +920,8 @@ static BOOL SeafFPResultIsCorruption(int rc)
     // Check and hint versions are seqs too: a counter below them would leave
     // checks no listing can ever confirm.
     for (NSString *sql in @[@"SELECT MAX(seq) FROM identity", @"SELECT MAX(seq) FROM working_set",
-                            @"SELECT MAX(version) FROM fp_check", @"SELECT MAX(MAX(version), MAX(decided_seq)) FROM fp_hint"]) {
+                            @"SELECT MAX(version) FROM fp_check", @"SELECT MAX(MAX(version), MAX(decided_seq)) FROM fp_hint",
+                            @"SELECT MAX(version) FROM fp_pending_recent"]) {
         sqlite3_stmt *stmt = [self prepareLocked:sql];
         if (!stmt) continue;
         if ([self stepLocked:stmt] == SQLITE_ROW) {
@@ -2818,7 +2826,7 @@ static BOOL SeafFPRecordDetachedFromPath(SeafFPRecord *record, NSString *path)
 
 - (BOOL)dropDirectoryChecksLockedOfRepo:(NSString *)repoId
 {
-    for (NSString *sql in @[@"DELETE FROM fp_check WHERE repo_id = ?", @"DELETE FROM fp_hint WHERE repo_id = ?"]) {
+    for (NSString *sql in @[@"DELETE FROM fp_check WHERE repo_id = ?", @"DELETE FROM fp_hint WHERE repo_id = ?", @"DELETE FROM fp_pending_recent WHERE repo_id = ?"]) {
         sqlite3_stmt *stmt = [self prepareLocked:sql];
         if (!stmt) return NO;
         SeafFPBindText(stmt, 1, repoId);
@@ -3035,6 +3043,7 @@ static BOOL SeafFPRecordDetachedFromPath(SeafFPRecord *record, NSString *path)
             // listed back to back.
             if (unverified && ![self requestDirectoryCheckLockedForRepo:repoId path:dir delay:kUnverifiedRecheckDelay]) { *rollback = YES; return NO; }
         }
+        if (![self consumePendingRecentsLockedForRepo:repoId directory:dir requestStartSeq:S changed:&changed]) { *rollback = YES; return NO; }
         return changed;
     } requestSignal:YES];
 }
@@ -3095,6 +3104,25 @@ static BOOL SeafFPRecordDetachedFromPath(SeafFPRecord *record, NSString *path)
             if (!record) {
                 *rollback = YES;
                 return NO;
+            }
+            if (!isDir) {
+                sqlite3_stmt *pStmt = [self prepareLocked:@"SELECT event_time FROM fp_pending_recent WHERE repo_id = ? AND path = ?"];
+                if (!pStmt) { *rollback = YES; return NO; }
+                SeafFPBindText(pStmt, 1, repoId);
+                SeafFPBindText(pStmt, 2, path);
+                int prc = [self stepLocked:pStmt];
+                long long pendingTime = (prc == SQLITE_ROW) ? sqlite3_column_int64(pStmt, 0) : 0;
+                sqlite3_finalize(pStmt);
+                if (prc != SQLITE_ROW && prc != SQLITE_DONE) { *rollback = YES; return NO; }
+                if (pendingTime > 0) {
+                    BOOL pub = NO;
+                    if (![self applyRecentActivityLockedForRepo:repoId path:path eventTime:pendingTime
+                                                   allowPending:NO published:&pub pendingAdded:NULL]) {
+                        *rollback = YES;
+                        return NO;
+                    }
+                    if (pub) changed = YES;
+                }
             }
         }
         return changed;
@@ -4024,12 +4052,123 @@ static long long SeafFPMoveJournalAge(NSDictionary *recovery, long long now)
 #pragma mark - Activity clues
 
 static NSString * const kMetaActivityProgress = @"fp_activity_progress_v1";
+static NSString * const kMetaRecentsBackfilled = @"fp_recents_backfilled_v1";
 /// Seen activities are kept this long behind the collection boundary (the
 /// overlap a later scan re-reads is much shorter).
 static const long long kActivitySeenRetention = 24 * 3600;
 // Replacement evidence must survive the initial week's scan and the next
 // day's rename verification even though duplicate-event hashes expire sooner.
 static const long long kPathReplacementRetention = 8 * 24 * 3600;
+// Pending recent-file hints older than the 30-day recents window are pruned
+// alongside activity-log retention so unvisited paths do not linger forever.
+static const long long kPendingRecentRetention = 35 * 24 * 3600;
+
+static NSString *SeafFPActivityString(id value)
+{
+    return [value isKindOfClass:[NSString class]] && [value length] > 0 ? value : nil;
+}
+
+static long long SeafFPParseActivityTime(id raw)
+{
+    if ([raw isKindOfClass:[NSNumber class]]) return [raw longLongValue];
+    NSString *string = SeafFPActivityString(raw);
+    if (!string) return 0;
+    static NSDateFormatter *whole;
+    static NSDateFormatter *fractional;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSLocale *posix = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        NSTimeZone *utc = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        whole = [NSDateFormatter new];
+        whole.locale = posix;
+        whole.timeZone = utc;
+        whole.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssXXXXX";
+        fractional = [NSDateFormatter new];
+        fractional.locale = posix;
+        fractional.timeZone = utc;
+        fractional.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSSSSSXXXXX";
+    });
+    NSDate *date = [whole dateFromString:string] ?: [fractional dateFromString:string];
+    return date ? (long long)date.timeIntervalSince1970 : 0;
+}
+
+NSArray<NSDictionary *> *SeafFPRecentFileActivityEntries(NSArray *events,
+                                                         NSString * _Nullable accountEmail,
+                                                         long long * _Nullable outOldestTime)
+{
+    long long oldest = LLONG_MAX;
+    NSString *trimmedEmail = [accountEmail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (id obj in events) {
+        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *event = (NSDictionary *)obj;
+        long long eventTime = SeafFPParseActivityTime(event[@"time"]);
+        if (eventTime > 0 && eventTime < oldest) oldest = eventTime;
+        if (trimmedEmail.length == 0 || eventTime <= 0) continue;
+
+        NSString *author = [SeafFPActivityString(event[@"author_email"]) stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!author || [author caseInsensitiveCompare:trimmedEmail] != NSOrderedSame) continue;
+
+        NSString *repoId = SeafFPActivityString(event[@"repo_id"]);
+        NSString *op = SeafFPActivityString(event[@"op_type"]).lowercaseString;
+        NSString *objType = SeafFPActivityString(event[@"obj_type"]).lowercaseString;
+        if (!repoId || !op) continue;
+        if (objType && [objType rangeOfString:@"draft"].location != NSNotFound) continue;
+        if (![objType isEqualToString:@"file"]) continue;
+
+        NSString *mapped = nil;
+        if ([op isEqualToString:@"edit"] || [op isEqualToString:@"update"]) {
+            mapped = SeafFPActivityOpEdit;
+        } else if ([op isEqualToString:@"create"] || [op isEqualToString:@"recover"]
+                   || [op isEqualToString:@"restore"] || [op isEqualToString:@"publish"]) {
+            mapped = SeafFPActivityOpCreate;
+        } else if ([op isEqualToString:@"rename"] || [op isEqualToString:@"move"]) {
+            mapped = SeafFPActivityOpMove;
+        } else if ([op isEqualToString:@"batch_create"]) {
+            mapped = SeafFPActivityOpCreate;
+        } else {
+            continue;
+        }
+
+        if ([op isEqualToString:@"batch_create"] && [event[@"details"] isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)event[@"details"]) {
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                NSString *itemType = SeafFPActivityString(item[@"obj_type"]).lowercaseString;
+                if (itemType && ![itemType isEqualToString:@"file"]) continue;
+                NSString *itemPath = SeafFPActivityString(item[@"path"]);
+                if (!itemPath) continue;
+                NSString *norm = [SeafFPIdentifier normalizedPath:itemPath];
+                if ([norm isEqualToString:@"/"]) continue;
+                if ([norm.lastPathComponent.lowercaseString hasSuffix:@"(draft).md"]) continue;
+                [entries addObject:@{
+                    SeafFPEntryRepoId: repoId,
+                    SeafFPEntryOp: mapped,
+                    SeafFPEntryPath: norm,
+                    SeafFPEntryMtime: @(eventTime),
+                    SeafFPEntryIsDir: @NO,
+                    SeafFPEntryIsCurrentUser: @YES,
+                }];
+            }
+            continue;
+        }
+
+        NSString *path = SeafFPActivityString(event[@"path"]);
+        if (!path) continue;
+        NSString *norm = [SeafFPIdentifier normalizedPath:path];
+        if ([norm isEqualToString:@"/"]) continue;
+        if (![op isEqualToString:@"publish"] && [norm.lastPathComponent.lowercaseString hasSuffix:@"(draft).md"]) continue;
+        [entries addObject:@{
+            SeafFPEntryRepoId: repoId,
+            SeafFPEntryOp: mapped,
+            SeafFPEntryPath: norm,
+            SeafFPEntryMtime: @(eventTime),
+            SeafFPEntryIsDir: @NO,
+            SeafFPEntryIsCurrentUser: @YES,
+        }];
+    }
+    if (outOldestTime) *outOldestTime = (oldest == LLONG_MAX) ? 0 : oldest;
+    return entries;
+}
 
 - (nullable NSDictionary *)activityProgress
 {
@@ -4038,10 +4177,226 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
     return progress;
 }
 
+- (BOOL)recentsBackfilled
+{
+    __block BOOL done = NO;
+    [self perform:^{ done = [[self metaValueLockedForKey:kMetaRecentsBackfilled] isEqualToString:@"1"]; }];
+    return done;
+}
+
+/// Monotonically advances decoration.lastUsedDate for an indexed live file
+/// (bumping its identity.seq so the working set publishes the update), or
+/// remembers the timestamp in fp_pending_recent until its directory is listed.
+- (BOOL)applyRecentActivityLockedForRepo:(NSString *)repoId
+                                    path:(NSString *)path
+                               eventTime:(long long)eventTime
+                            allowPending:(BOOL)allowPending
+                               published:(BOOL * _Nullable)published
+                            pendingAdded:(BOOL * _Nullable)pendingAdded
+{
+    if (repoId.length == 0 || path.length == 0 || [path isEqualToString:@"/"] || eventTime <= 0) return YES;
+    SeafFPRecord *record = [self recordLockedForRepo:repoId path:path];
+    if (![self transactionHealthyLocked]) return NO;
+    if (record && !record.deleted && !record.isDir) {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)eventTime];
+        SeafFPDecoration *dec = [self decorationLockedForItem:record.itemIdentifier] ?: [SeafFPDecoration new];
+        if (![self transactionHealthyLocked]) return NO;
+        dec.itemIdentifier = record.itemIdentifier;
+        if (!dec.lastUsedDate || [date timeIntervalSinceDate:dec.lastUsedDate] >= 1.0) {
+            dec.lastUsedDate = date;
+            if (![self setDecorationLocked:dec]) return NO;
+            long long seq = [self nextSeqLocked];
+            if (seq <= 0) return NO;
+            sqlite3_stmt *upd = [self prepareLocked:@"UPDATE identity SET seq = ? WHERE uuid = ?"];
+            if (!upd) return NO;
+            sqlite3_bind_int64(upd, 1, seq);
+            SeafFPBindText(upd, 2, record.uuid);
+            int rc = [self stepLocked:upd];
+            sqlite3_finalize(upd);
+            if (rc != SQLITE_DONE) return NO;
+            if (published) *published = YES;
+        }
+        sqlite3_stmt *del = [self prepareLocked:@"DELETE FROM fp_pending_recent WHERE repo_id = ? AND path = ?"];
+        if (!del) return NO;
+        SeafFPBindText(del, 1, repoId);
+        SeafFPBindText(del, 2, path);
+        int drc = [self stepLocked:del];
+        sqlite3_finalize(del);
+        return drc == SQLITE_DONE;
+    }
+    if (!allowPending) return YES;
+    sqlite3_stmt *existingStmt = [self prepareLocked:@"SELECT event_time FROM fp_pending_recent WHERE repo_id = ? AND path = ?"];
+    if (!existingStmt) return NO;
+    SeafFPBindText(existingStmt, 1, repoId);
+    SeafFPBindText(existingStmt, 2, path);
+    int erc = [self stepLocked:existingStmt];
+    BOOL hasExisting = (erc == SQLITE_ROW);
+    long long existingTime = hasExisting ? sqlite3_column_int64(existingStmt, 0) : 0;
+    sqlite3_finalize(existingStmt);
+    if (erc != SQLITE_ROW && erc != SQLITE_DONE) return NO;
+    if (hasExisting && existingTime >= eventTime) return YES;
+
+    NSString *dirPath = [SeafFPIdentifier normalizedPath:path.stringByDeletingLastPathComponent];
+    long long version = [self nextSeqLocked];
+    if (version <= 0) return NO;
+    sqlite3_stmt *ins = [self prepareLocked:
+        @"INSERT INTO fp_pending_recent(repo_id, path, dir_path, event_time, version) VALUES(?,?,?,?,?) "
+         "ON CONFLICT(repo_id, path) DO UPDATE SET dir_path = excluded.dir_path, "
+         "event_time = MAX(event_time, excluded.event_time), version = excluded.version"];
+    if (!ins) return NO;
+    SeafFPBindText(ins, 1, repoId);
+    SeafFPBindText(ins, 2, path);
+    SeafFPBindText(ins, 3, dirPath);
+    sqlite3_bind_int64(ins, 4, eventTime);
+    sqlite3_bind_int64(ins, 5, version);
+    int irc = [self stepLocked:ins];
+    sqlite3_finalize(ins);
+    if (irc != SQLITE_DONE) return NO;
+    if (pendingAdded) *pendingAdded = YES;
+    return YES;
+}
+
+/// Applies any fp_pending_recent timestamps for files now present in `dir`,
+/// and prunes unfulfilled entries that a fresh listing (`requestStartSeq >= 0`)
+/// has proved absent (including deeper entries whose missing ancestor under
+/// `dir` was not returned by the fresh listing).
+- (BOOL)consumePendingRecentsLockedForRepo:(NSString *)repoId
+                                 directory:(NSString *)dir
+                           requestStartSeq:(long long)requestStartSeq
+                                   changed:(BOOL *)changed
+{
+    NSMutableArray<NSDictionary *> *direct = [NSMutableArray array];
+    sqlite3_stmt *stmt = [self prepareLocked:@"SELECT path, event_time, version FROM fp_pending_recent WHERE repo_id = ? AND dir_path = ?"];
+    if (!stmt) return NO;
+    SeafFPBindText(stmt, 1, repoId);
+    SeafFPBindText(stmt, 2, dir);
+    int rc;
+    while ((rc = [self stepLocked:stmt]) == SQLITE_ROW) {
+        NSString *p = SeafFPColumnText(stmt, 0);
+        long long t = sqlite3_column_int64(stmt, 1);
+        long long v = sqlite3_column_int64(stmt, 2);
+        if (p) [direct addObject:@{@"path": p, @"time": @(t), @"version": @(v)}];
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return NO;
+
+    for (NSDictionary *row in direct) {
+        NSString *p = row[@"path"];
+        long long t = [row[@"time"] longLongValue];
+        long long v = [row[@"version"] longLongValue];
+        SeafFPRecord *rec = [self recordLockedForRepo:repoId path:p];
+        if (![self transactionHealthyLocked]) return NO;
+        if (rec && !rec.deleted && !rec.isDir) {
+            BOOL pub = NO;
+            if (![self applyRecentActivityLockedForRepo:repoId path:p eventTime:t allowPending:NO published:&pub pendingAdded:NULL]) return NO;
+            if (pub && changed) *changed = YES;
+        } else if (requestStartSeq >= 0 && v <= requestStartSeq) {
+            sqlite3_stmt *del = [self prepareLocked:@"DELETE FROM fp_pending_recent WHERE repo_id = ? AND path = ? AND version <= ?"];
+            if (!del) return NO;
+            SeafFPBindText(del, 1, repoId);
+            SeafFPBindText(del, 2, p);
+            sqlite3_bind_int64(del, 3, requestStartSeq);
+            int drc = [self stepLocked:del];
+            sqlite3_finalize(del);
+            if (drc != SQLITE_DONE) return NO;
+        }
+    }
+
+    if (requestStartSeq < 0) return YES;
+    // Prune deeper pending entries whose immediate child directory under `dir`
+    // is absent from this fresh listing, so deleted subtrees cannot re-trigger
+    // directory checks forever.
+    NSString *prefix = [dir isEqualToString:@"/"] ? @"/" : [dir stringByAppendingString:@"/"];
+    NSMutableArray<NSDictionary *> *deeper = [NSMutableArray array];
+    sqlite3_stmt *deepStmt = [self prepareLocked:@"SELECT path, dir_path, version FROM fp_pending_recent WHERE repo_id = ? AND dir_path != ? AND version <= ?"];
+    if (!deepStmt) return NO;
+    SeafFPBindText(deepStmt, 1, repoId);
+    SeafFPBindText(deepStmt, 2, dir);
+    sqlite3_bind_int64(deepStmt, 3, requestStartSeq);
+    while ((rc = [self stepLocked:deepStmt]) == SQLITE_ROW) {
+        NSString *p = SeafFPColumnText(deepStmt, 0);
+        NSString *dp = SeafFPColumnText(deepStmt, 1);
+        long long v = sqlite3_column_int64(deepStmt, 2);
+        if (p && dp && [dp hasPrefix:prefix]) {
+            [deeper addObject:@{@"path": p, @"dir": dp, @"version": @(v)}];
+        }
+    }
+    sqlite3_finalize(deepStmt);
+    if (rc != SQLITE_DONE) return NO;
+
+    for (NSDictionary *row in deeper) {
+        NSString *dp = row[@"dir"];
+        NSString *rest = [dp substringFromIndex:prefix.length];
+        NSRange slash = [rest rangeOfString:@"/"];
+        NSString *childName = (slash.location == NSNotFound) ? rest : [rest substringToIndex:slash.location];
+        if (childName.length == 0) continue;
+        NSString *childPath = [prefix stringByAppendingString:childName];
+        SeafFPRecord *childRec = [self recordLockedForRepo:repoId path:childPath];
+        if (![self transactionHealthyLocked]) return NO;
+        if (!childRec || childRec.deleted || !childRec.isDir) {
+            sqlite3_stmt *del = [self prepareLocked:@"DELETE FROM fp_pending_recent WHERE repo_id = ? AND path = ? AND version <= ?"];
+            if (!del) return NO;
+            SeafFPBindText(del, 1, repoId);
+            SeafFPBindText(del, 2, row[@"path"]);
+            sqlite3_bind_int64(del, 3, requestStartSeq);
+            int drc = [self stepLocked:del];
+            sqlite3_finalize(del);
+            if (drc != SQLITE_DONE) return NO;
+        }
+    }
+    return YES;
+}
+
+- (NSArray<NSString *> *)pendingRecentContainerIdentifiersForVisibleRepos:(nullable NSSet<NSString *> *)visibleRepoIds
+                                                                    limit:(NSUInteger)limit
+{
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    [self perform:^{
+        NSMutableArray<NSDictionary *> *dirs = [NSMutableArray array];
+        sqlite3_stmt *stmt = [self prepareLocked:
+            @"SELECT repo_id, dir_path, MAX(event_time) AS latest "
+             "FROM fp_pending_recent GROUP BY repo_id, dir_path ORDER BY latest DESC"];
+        if (!stmt) return;
+        while ([self stepLocked:stmt] == SQLITE_ROW) {
+            NSString *repoId = SeafFPColumnText(stmt, 0);
+            NSString *dirPath = SeafFPColumnText(stmt, 1);
+            if (repoId && dirPath) [dirs addObject:@{@"repo": repoId, @"dir": dirPath}];
+        }
+        sqlite3_finalize(stmt);
+
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (NSDictionary *entry in dirs) {
+            if (limit > 0 && result.count >= limit) break;
+            NSString *repoId = entry[@"repo"];
+            if (visibleRepoIds && ![visibleRepoIds containsObject:repoId]) continue;
+            NSString *cur = entry[@"dir"];
+            NSString *container = nil;
+            while (cur.length > 0 && ![cur isEqualToString:@"/"]) {
+                SeafFPRecord *rec = [self recordLockedForRepo:repoId path:cur];
+                if (rec && !rec.deleted && rec.isDir) {
+                    container = rec.itemIdentifier;
+                    break;
+                }
+                NSString *parent = [SeafFPIdentifier normalizedPath:cur.stringByDeletingLastPathComponent];
+                if ([parent isEqualToString:cur]) break;
+                cur = parent;
+            }
+            if (!container) container = [SeafFPIdentifier identifierForRepo:repoId];
+            if (container && ![seen containsObject:container]) {
+                [seen addObject:container];
+                [result addObject:container];
+            }
+        }
+    }];
+    return result;
+}
+
 /// The checks and the rename hint one activity entry asks for. `requested`
 /// holds the directories already asked for by the same page: their version
 /// moves once per page.
-- (BOOL)recordActivityEntryLocked:(NSDictionary *)entry requested:(NSMutableSet<NSString *> *)requested
+- (BOOL)recordActivityEntryLocked:(NSDictionary *)entry
+                        requested:(NSMutableSet<NSString *> *)requested
+                        published:(BOOL *)published
 {
     NSString *repoId = SeafFPEntryString(entry, SeafFPEntryRepoId);
     NSString *op = SeafFPEntryString(entry, SeafFPEntryOp);
@@ -4075,6 +4430,9 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
         if (!record || record.deleted) return [self transactionHealthyLocked];
         return check(record.directoryPath);
     }
+    BOOL isRecentFileTouch = [entry[SeafFPEntryIsCurrentUser] boolValue]
+        && ![entry[SeafFPEntryIsDir] boolValue]
+        && eventTime > 0;
     NSString *rawOld = SeafFPEntryString(entry, SeafFPEntryOldPath);
     NSString *oldPath = rawOld ? [SeafFPIdentifier normalizedPath:rawOld] : nil;
     if ([op isEqualToString:SeafFPActivityOpMove] && oldPath && ![oldPath isEqualToString:@"/"] && ![oldPath isEqualToString:path]) {
@@ -4095,8 +4453,10 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
         if (rc != SQLITE_DONE) return NO;
         // A cached listing from before the rename must not bring the old path back.
         if (![self setMetaValueLocked:[NSString stringWithFormat:@"%lld", version] forKey:[self departedPathKeyForRepo:repoId path:oldPath]]) return NO;
+        if (isRecentFileTouch && ![self applyRecentActivityLockedForRepo:repoId path:path eventTime:eventTime allowPending:YES published:published pendingAdded:NULL]) return NO;
         return check(oldPath.stringByDeletingLastPathComponent) && check(path.stringByDeletingLastPathComponent);
     }
+    if (isRecentFileTouch && ![self applyRecentActivityLockedForRepo:repoId path:path eventTime:eventTime allowPending:YES published:published pendingAdded:NULL]) return NO;
     // create, edit, restore, publish -- and a rename that came without its old path
     return check(path.stringByDeletingLastPathComponent);
 }
@@ -4107,6 +4467,7 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
         NSMutableSet<NSString *> *requested = [NSMutableSet set];
         NSMutableDictionary<NSString *, NSNumber *> *isNew = [NSMutableDictionary dictionary];
         BOOL recorded = NO;
+        BOOL published = NO;
         for (NSDictionary *entry in entries) {
             NSString *hash = SeafFPEntryString(entry, SeafFPEntryActivityHash);
             if (hash) {
@@ -4124,7 +4485,7 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
                 }
                 if (!fresh.boolValue) continue;
             }
-            if (![self recordActivityEntryLocked:entry requested:requested]) { *rollback = YES; return NO; }
+            if (![self recordActivityEntryLocked:entry requested:requested published:&published]) { *rollback = YES; return NO; }
             recorded = YES;
         }
         if (progress) {
@@ -4134,18 +4495,74 @@ static const long long kPathReplacementRetention = 8 * 24 * 3600;
                 NSDictionary<NSString *, NSNumber *> *retention = @{
                     @"DELETE FROM fp_activity_seen WHERE event_time < ?": @(kActivitySeenRetention),
                     @"DELETE FROM fp_path_replacement WHERE event_time < ?": @(kPathReplacementRetention),
+                    @"DELETE FROM fp_pending_recent WHERE event_time < ?": @(kPendingRecentRetention),
                 };
                 for (NSString *sql in retention) {
+                    long long cutoff = boundary - retention[sql].longLongValue;
+                    if (cutoff <= 0) continue;
                     sqlite3_stmt *stmt = [self prepareLocked:sql];
                     if (!stmt) { *rollback = YES; return NO; }
-                    sqlite3_bind_int64(stmt, 1, boundary - retention[sql].longLongValue);
+                    sqlite3_bind_int64(stmt, 1, cutoff);
                     int rc = [self stepLocked:stmt];
                     sqlite3_finalize(stmt);
                     if (rc != SQLITE_DONE) { *rollback = YES; return NO; }
                 }
             }
         }
+        if (published && ![self requestWorkingSetSignalLocked]) { *rollback = YES; return NO; }
         return recorded;
+    } requestSignal:NO];
+}
+
+- (SeafFPWriteResult)recordRecentActivityEntries:(NSArray<NSDictionary *> *)entries
+                                     queueChecks:(BOOL)queueChecks
+                                  markBackfilled:(BOOL)markBackfilled
+{
+    return [self performWrite:^BOOL(BOOL *rollback) {
+        NSMutableSet<NSString *> *requested = [NSMutableSet set];
+        BOOL changed = NO;
+        BOOL published = NO;
+        for (NSDictionary *entry in entries) {
+            if (entry[SeafFPEntryIsCurrentUser] && ![entry[SeafFPEntryIsCurrentUser] boolValue]) continue;
+            if ([entry[SeafFPEntryIsDir] boolValue]) continue;
+            NSString *op = SeafFPEntryString(entry, SeafFPEntryOp);
+            if ([op isEqualToString:SeafFPActivityOpDelete]) continue;
+            NSString *repoId = SeafFPEntryString(entry, SeafFPEntryRepoId);
+            NSString *path = [SeafFPIdentifier normalizedPath:SeafFPEntryString(entry, SeafFPEntryPath)];
+            long long eventTime = SeafFPEntryNumber(entry, SeafFPEntryMtime, 0);
+            if (repoId.length == 0 || [path isEqualToString:@"/"] || eventTime <= 0) continue;
+            BOOL itemPublished = NO;
+            BOOL itemPending = NO;
+            if (![self applyRecentActivityLockedForRepo:repoId path:path eventTime:eventTime
+                                           allowPending:YES published:&itemPublished pendingAdded:&itemPending]) {
+                *rollback = YES;
+                return NO;
+            }
+            if (itemPublished) {
+                published = YES;
+                changed = YES;
+            }
+            if (itemPending) {
+                changed = YES;
+                if (queueChecks) {
+                    NSString *dir = [SeafFPIdentifier normalizedPath:path.stringByDeletingLastPathComponent];
+                    NSString *key = [NSString stringWithFormat:@"%@\n%@", repoId, dir];
+                    if (![requested containsObject:key]) {
+                        [requested addObject:key];
+                        if (![self requestDirectoryCheckLockedForRepo:repoId path:dir]) { *rollback = YES; return NO; }
+                    }
+                }
+            }
+        }
+        if (markBackfilled && ![self setMetaValueLocked:@"1" forKey:kMetaRecentsBackfilled]) {
+            *rollback = YES;
+            return NO;
+        }
+        if (published && ![self requestWorkingSetSignalLocked]) {
+            *rollback = YES;
+            return NO;
+        }
+        return changed;
     } requestSignal:NO];
 }
 
