@@ -1,0 +1,209 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag, or commit SHA to build'
+        required: false
+        default: 'feature/files-app-recents-sync'
+        type: string
+      scheme:
+        description: 'Xcode scheme to build'
+        required: false
+        default: 'seafileApp'
+        type: string
+      run_tests:
+        description: 'Run File Provider regression tests before building'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build unsigned IPA (arm64 device)
+    runs-on: macos-26
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'feature/files-app-recents-sync' }}
+          submodules: recursive
+
+      - name: Show Xcode and environment info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          git log -n 2 --oneline
+
+      - name: Run File Provider regression tests
+        if: ${{ inputs.run_tests != false }}
+        run: |
+          chmod +x SeafFileProvider/StoreTest/run.sh
+          SeafFileProvider/StoreTest/run.sh
+
+      - name: Ensure CocoaPods is installed
+        run: |
+          if ! command -v pod >/dev/null 2>&1; then
+            gem install cocoapods --no-document
+          fi
+          pod --version
+
+      - name: Pod install (force HTTPS for git submodules)
+        run: |
+          set -e
+          git config --global --unset-all url."https://github.com/".insteadOf || true
+          git config --global --add url."https://github.com/".insteadOf "git@github.com:"
+          git config --global --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://github.com/".insteadOf "git://"
+          pod install --repo-update
+
+      - name: Build unsigned device bundle (arm64)
+        env:
+          SCHEME: ${{ inputs.scheme || 'seafileApp' }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace seafilePro.xcworkspace \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            clean build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ENABLE_BITCODE=NO
+
+      - name: Ad-hoc sign bundles with expanded entitlements
+        run: |
+          set -euo pipefail
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n1)
+          test -n "$APP_PATH"
+          echo "Built app: $APP_PATH"
+
+          STAGE_DIR="build/ipa-stage"
+          rm -rf "$STAGE_DIR" dist
+          mkdir -p "$STAGE_DIR/Payload" "$STAGE_DIR/entitlements" dist
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
+          STAGED_APP="$STAGE_DIR/Payload/$(basename "$APP_PATH")"
+
+          # Ad-hoc sign any embedded frameworks or dylibs first
+          if [ -d "$STAGED_APP/Frameworks" ]; then
+            find "$STAGED_APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -print0 | \
+              while IFS= read -r -d '' fw; do
+                codesign --force --sign - "$fw"
+              done
+          fi
+
+          # Expand Xcode variables in each .entitlements file and ad-hoc sign inner-to-outer
+          # so re-signing tools (SideStore, AltStore, Sideloadly, zsign, TrollStore) read
+          # the exact App Groups and Keychain entitlements from LC_CODE_SIGNATURE.
+          python3 - "$STAGED_APP" "$STAGE_DIR/entitlements" <<'PY'
+          import os, plistlib, subprocess, sys
+
+          staged_app = sys.argv[1]
+          out_dir = sys.argv[2]
+
+          entitlement_map = [
+              (os.path.join(staged_app, "PlugIns", "SeafFileProvider.appex"), "SeafFileProvider/SeafFileProvider.entitlements"),
+              (os.path.join(staged_app, "PlugIns", "SeafAction.appex"), "SeafAction/SeafAction.entitlements"),
+              (os.path.join(staged_app, "PlugIns", "SeafShare.appex"), "SeafShare/SeafShare.entitlements"),
+              (os.path.join(staged_app, "PlugIns", "SeafFileProviderActionsUI.appex"), None),
+              (staged_app, "seafile/seafile.entitlements"),
+          ]
+
+          def expand_value(val, bundle_id):
+              if isinstance(val, str):
+                  val = val.replace("$(CFBundleIdentifier)", bundle_id)
+                  val = val.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle_id)
+                  val = val.replace("$(AppIdentifierPrefix)", "0000000000.")
+                  val = val.replace("$(TeamIdentifierPrefix)", "0000000000.")
+                  return val
+              if isinstance(val, list):
+                  return [expand_value(v, bundle_id) for v in val]
+              if isinstance(val, dict):
+                  return {k: expand_value(v, bundle_id) for k, v in val.items()}
+              return val
+
+          for bundle_path, src_ent in entitlement_map:
+              if not os.path.isdir(bundle_path):
+                  raise SystemExit(f"Missing expected bundle: {bundle_path}")
+              info_path = os.path.join(bundle_path, "Info.plist")
+              with open(info_path, "rb") as f:
+                  info = plistlib.load(f)
+              bundle_id = info.get("CFBundleIdentifier", "")
+              if not bundle_id:
+                  raise SystemExit(f"Missing CFBundleIdentifier in {info_path}")
+              cmd = ["codesign", "--force", "--sign", "-"]
+              if src_ent:
+                  with open(src_ent, "rb") as f:
+                      ent = plistlib.load(f)
+                  expanded = expand_value(ent, bundle_id)
+                  out_ent = os.path.join(out_dir, os.path.basename(bundle_path) + ".entitlements")
+                  with open(out_ent, "wb") as f:
+                      plistlib.dump(expanded, f, fmt=plistlib.FMT_XML)
+                  cmd += ["--entitlements", out_ent]
+              cmd.append(bundle_path)
+              print("Signing:", " ".join(cmd))
+              subprocess.run(cmd, check=True)
+          PY
+
+      - name: Verify embedded extensions and entitlements
+        run: |
+          set -euo pipefail
+          STAGED_APP=$(find build/ipa-stage/Payload -maxdepth 1 -name '*.app' | head -n1)
+          echo "=== PlugIns ==="
+          ls -la "$STAGED_APP/PlugIns"
+
+          for ext in SeafFileProvider.appex SeafFileProviderActionsUI.appex SeafAction.appex SeafShare.appex; do
+            test -d "$STAGED_APP/PlugIns/$ext"
+          done
+
+          echo "=== SeafFileProvider Info.plist ==="
+          plutil -p "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" \
+            "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qx "com.apple.fileprovider-nonui"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionFileProviderDocumentGroup" \
+            "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qx "group.com.seafile.seafilePro"
+          /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionFileProviderSupportsEnumeration" \
+            "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qix "true"
+
+          echo "=== Embedded Entitlements Check ==="
+          for target in \
+            "$STAGED_APP" \
+            "$STAGED_APP/PlugIns/SeafFileProvider.appex" \
+            "$STAGED_APP/PlugIns/SeafAction.appex" \
+            "$STAGED_APP/PlugIns/SeafShare.appex"; do
+            echo "--- $target ---"
+            ENT=$(codesign -d --entitlements - --xml "$target" 2>/dev/null)
+            echo "$ENT"
+            echo "$ENT" | grep -q "group.com.seafile.seafilePro"
+          done
+
+      - name: Package Unsigned IPA
+        run: |
+          set -euo pipefail
+          STAGED_APP=$(find build/ipa-stage/Payload -maxdepth 1 -name '*.app' | head -n1)
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$STAGED_APP/Info.plist" 2>/dev/null || echo "dev")
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          IPA_NAME="SeafilePro-${VERSION}-${SHORT_SHA}-unsigned.ipa"
+          (cd build/ipa-stage && zip -qry "../../dist/${IPA_NAME}" Payload)
+          cp "dist/${IPA_NAME}" dist/SeafilePro-unsigned.ipa
+          ls -lh dist/
+          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeafilePro-unsigned-ipa
+          path: dist/SeafilePro-unsigned.ipa
+          retention-days: 30
