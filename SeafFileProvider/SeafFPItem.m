@@ -13,6 +13,8 @@ static const BOOL kSeafFPWriteOperationsEnabled = YES;
 
 @interface SeafFPItem ()
 @property (nonatomic, assign) BOOL isDirectory;
+@property (nonatomic, copy, nullable) NSString *baseContentVersion;
+@property (nonatomic, copy, nullable) NSString *baseMetadataVersion;
 @end
 
 @implementation SeafFPItem
@@ -146,7 +148,9 @@ static const BOOL kSeafFPWriteOperationsEnabled = YES;
     item.capabilities = [self baseCapabilitiesForDirectory:YES];
     long long mtime = [info[@"mtime"] longLongValue];
     NSString *metadata = [NSString stringWithFormat:@"%lld|%@|%@", mtime, info[@"name"] ?: @"", info[@"perm"] ?: @""];
-    item.itemVersion = [self versionWithContent:info[@"ooid"] metadata:metadata];
+    item.baseContentVersion = info[@"ooid"];
+    item.baseMetadataVersion = metadata;
+    item.itemVersion = [self versionWithContent:item.baseContentVersion metadata:metadata];
     if (mtime > 0) {
         item.contentModificationDate = [NSDate dateWithTimeIntervalSince1970:mtime];
     }
@@ -163,7 +167,9 @@ static const BOOL kSeafFPWriteOperationsEnabled = YES;
     item.contentType = record.isDir ? UTTypeFolder : [self contentTypeForFilename:item.filename];
     item.capabilities = [self capabilitiesForDirectory:record.isDir editable:editable];
     NSString *metadata = [NSString stringWithFormat:@"%lld|%lld|%@", record.mtime, record.size, item.filename];
-    item.itemVersion = [self versionWithContent:record.oid metadata:metadata];
+    item.baseContentVersion = record.oid;
+    item.baseMetadataVersion = metadata;
+    item.itemVersion = [self versionWithContent:item.baseContentVersion metadata:metadata];
     if (!record.isDir) {
         item.documentSize = @(record.size);
     }
@@ -178,6 +184,22 @@ static const BOOL kSeafFPWriteOperationsEnabled = YES;
     self.favoriteRank = decoration.favoriteRank;
     self.tagData = decoration.tagData;
     self.lastUsedDate = decoration.lastUsedDate;
+    // Include decoration fields in metadataVersion so fileproviderd picks up
+    // remote lastUsedDate / favorite / tag updates even when content, mtime,
+    // size and filename are unchanged. Undecorated items keep their exact
+    // base metadataVersion.
+    if (self.baseMetadataVersion) {
+        if (decoration && (decoration.favoriteRank || decoration.tagData.length > 0 || decoration.lastUsedDate)) {
+            NSString *rankPart = decoration.favoriteRank ? decoration.favoriteRank.stringValue : @"";
+            NSString *tagPart = decoration.tagData.length > 0 ? [decoration.tagData base64EncodedStringWithOptions:0] : @"";
+            NSString *usedPart = decoration.lastUsedDate ? [NSString stringWithFormat:@"%lld", (long long)llround(decoration.lastUsedDate.timeIntervalSince1970)] : @"";
+            NSString *metadata = [NSString stringWithFormat:@"%@|d:%@:%@:%@",
+                                  self.baseMetadataVersion, rankPart, tagPart, usedPart];
+            self.itemVersion = [SeafFPItem versionWithContent:self.baseContentVersion metadata:metadata];
+        } else {
+            self.itemVersion = [SeafFPItem versionWithContent:self.baseContentVersion metadata:self.baseMetadataVersion];
+        }
+    }
 }
 
 - (NSString *)description

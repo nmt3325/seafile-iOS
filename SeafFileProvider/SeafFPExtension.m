@@ -114,6 +114,9 @@ static BOOL SeafFPRequestNeverReachedServer(NSError *error)
 // Signals the system refused in a row (domain disabled or being removed):
 // each one doubles the wait before the next attempt.
 @property (nonatomic, assign) NSUInteger workingSetSignalFailures;
+// Throttling for extension-side recent-activity fetches.
+@property (nonatomic, strong, nullable) NSDate *lastActivityRefreshAt;
+@property (nonatomic, assign) BOOL activityRefreshInFlight;
 @end
 
 /// Collects the identifiers handed out by the system's materialized-items enumerator.
@@ -2455,6 +2458,108 @@ static BOOL SeafFPRenameSucceeded(BOOL success, NSError *error)
         // SeafFile's thumb bookkeeping is main-queue affine.
         dispatch_async(dispatch_get_main_queue(), next);
     }
+}
+
+#pragma mark - Recent activity refresh
+
+static const NSTimeInterval kSeafFPExtensionActivityRefreshInterval = 120.0;
+static const NSUInteger kSeafFPExtensionActivityPageSize = 100;
+
+- (void)refreshRecentActivitiesIfNeeded:(void (^)(BOOL updated))completion
+{
+    void (^finish)(BOOL) = ^(BOOL updated) {
+        if (completion) completion(updated);
+    };
+    if (self.invalidated || [self accessError]) {
+        finish(NO);
+        return;
+    }
+    SeafConnection *conn = self.connection;
+    SeafFPStore *store = self.store;
+    if (!conn || !store || ![store isOpen]) {
+        finish(NO);
+        return;
+    }
+    NSString *accountEmail = conn.email.length > 0 ? conn.email : conn.username;
+    if (accountEmail.length == 0) {
+        finish(NO);
+        return;
+    }
+    NSDate *now = [NSDate date];
+    @synchronized (self) {
+        if (self.activityRefreshInFlight) {
+            finish(NO);
+            return;
+        }
+        if (self.lastActivityRefreshAt && [now timeIntervalSinceDate:self.lastActivityRefreshAt] < kSeafFPExtensionActivityRefreshInterval) {
+            finish(NO);
+            return;
+        }
+        self.activityRefreshInFlight = YES;
+    }
+    NSString *url = [NSString stringWithFormat:API_URL_V21"/activities/?page=1&per_page=%lu",
+                     (unsigned long)kSeafFPExtensionActivityPageSize];
+    __weak typeof(self) weakSelf = self;
+    [conn sendRequest:url success:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON) {
+        typeof(self) strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.invalidated) {
+            finish(NO);
+            return;
+        }
+        NSArray *events = ([JSON isKindOfClass:[NSDictionary class]] && [JSON[@"events"] isKindOfClass:[NSArray class]])
+            ? JSON[@"events"] : @[];
+        NSArray<NSDictionary *> *entries = SeafFPRecentFileActivityEntries(events, accountEmail, NULL);
+        BOOL updated = NO;
+        if (entries.count > 0 && [store isOpen]) {
+            NSMutableSet<NSString *> *locked = [NSMutableSet set];
+            for (id item in conn.rootFolder.items) {
+                if ([item isKindOfClass:[SeafRepo class]]) {
+                    SeafRepo *repo = item;
+                    if (repo.repoId.length > 0 && repo.passwordRequired) [locked addObject:repo.repoId];
+                }
+            }
+            NSDictionary<NSString *, NSDictionary *> *states = [store repositoryStates];
+            for (NSString *repoId in states) {
+                if (![states[repoId][@"availability"] isEqual:@"visible"]) [locked addObject:repoId];
+            }
+            NSArray<NSDictionary *> *filtered = entries;
+            if (locked.count > 0) {
+                NSMutableDictionary<NSString *, NSNumber *> *indexed = [NSMutableDictionary dictionary];
+                NSMutableArray<NSDictionary *> *kept = [NSMutableArray arrayWithCapacity:entries.count];
+                for (NSDictionary *entry in entries) {
+                    NSString *repoId = entry[SeafFPEntryRepoId];
+                    if ([locked containsObject:repoId]) {
+                        NSNumber *has = indexed[repoId];
+                        if (!has) {
+                            has = @([store childRecordsOfRepo:repoId parentUUID:nil].count > 0);
+                            indexed[repoId] = has;
+                        }
+                        if (!has.boolValue) continue;
+                    }
+                    [kept addObject:entry];
+                }
+                filtered = kept;
+            }
+            if (filtered.count > 0) {
+                SeafFPWriteResult res = [store recordRecentActivityEntries:filtered queueChecks:NO markBackfilled:NO];
+                updated = (res == SeafFPWriteChanged);
+            }
+        }
+        @synchronized (strongSelf) {
+            strongSelf.activityRefreshInFlight = NO;
+            strongSelf.lastActivityRefreshAt = [NSDate date];
+        }
+        finish(updated);
+    } failure:^(NSURLRequest *request, NSHTTPURLResponse *response, id JSON, NSError *error) {
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf) {
+            @synchronized (strongSelf) {
+                strongSelf.activityRefreshInFlight = NO;
+                strongSelf.lastActivityRefreshAt = [NSDate date];
+            }
+        }
+        finish(NO);
+    }];
 }
 
 @end
