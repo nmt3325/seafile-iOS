@@ -18,6 +18,16 @@ on:
         required: false
         default: true
         type: boolean
+      app_group_team_id:
+        description: 'Optional 10-char Apple Team ID (e.g. 7J7L77Y9BC) to align App Group & APP_ID for free Apple ID sideloading (BariStore/SideStore)'
+        required: false
+        default: ''
+        type: string
+      file_provider_only:
+        description: 'Keep only SeafFileProvider.appex (uses 2 App IDs instead of 5 on free Apple IDs)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -48,6 +58,58 @@ jobs:
         run: |
           chmod +x SeafFileProvider/StoreTest/run.sh
           SeafFileProvider/StoreTest/run.sh
+
+      - name: Patch App Group & APP_ID for sideloading (build-time only)
+        if: ${{ inputs.app_group_team_id != '' }}
+        env:
+          TEAM_ID: ${{ inputs.app_group_team_id }}
+        run: |
+          set -euo pipefail
+          python3 - "$TEAM_ID" <<'PY'
+          import os, re, sys
+
+          team_id = sys.argv[1].strip()
+          if not re.fullmatch(r"[A-Za-z0-9]{10}", team_id):
+              raise SystemExit(f"Invalid 10-char Apple Team ID: {team_id!r}")
+
+          base_group = "group.com.seafile.seafilePro"
+          target_group = f"{base_group}.{team_id}"
+          group_re = re.compile(re.escape(base_group) + r"(?!\." + re.escape(team_id) + r"\b)")
+
+          exts = {".h", ".m", ".mm", ".swift", ".plist", ".entitlements", ".pbxproj", ".xcconfig"}
+          skip_dirs = {".git", "Pods", "build", "dist"}
+
+          changed_files = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in skip_dirs]
+              for fn in files:
+                  _, ext = os.path.splitext(fn)
+                  if ext not in exts:
+                      continue
+                  path = os.path.join(root, fn)
+                  try:
+                      with open(path, "r", encoding="utf-8") as f:
+                          orig = f.read()
+                  except UnicodeDecodeError:
+                      continue
+                  updated = group_re.sub(target_group, orig)
+                  if path.endswith("Pod/Classes/SeafConstants.h"):
+                      updated = updated.replace(
+                          '#define APP_ID @"com.seafile.seafilePro"',
+                          f'#define APP_ID @"com.seafile.seafilePro.{team_id}"',
+                      )
+                  if updated != orig:
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(updated)
+                      changed_files.append(path)
+
+          print(f"Patched App Group -> {target_group} in {len(changed_files)} file(s):")
+          for p in sorted(changed_files):
+              print(f"  - {p}")
+          if not changed_files:
+              raise SystemExit("Expected to patch at least one file, found none")
+          PY
+          git diff --stat
 
       - name: Ensure CocoaPods is installed
         run: |
@@ -84,6 +146,8 @@ jobs:
             ENABLE_BITCODE=NO
 
       - name: Ad-hoc sign bundles with expanded entitlements
+        env:
+          FILE_PROVIDER_ONLY: ${{ inputs.file_provider_only }}
         run: |
           set -euo pipefail
           APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' | head -n1)
@@ -96,6 +160,14 @@ jobs:
           cp -R "$APP_PATH" "$STAGE_DIR/Payload/"
           STAGED_APP="$STAGE_DIR/Payload/$(basename "$APP_PATH")"
 
+          if [ "${FILE_PROVIDER_ONLY}" = "true" ]; then
+            echo "file_provider_only=true: keeping only SeafFileProvider.appex"
+            rm -rf \
+              "$STAGED_APP/PlugIns/SeafAction.appex" \
+              "$STAGED_APP/PlugIns/SeafShare.appex" \
+              "$STAGED_APP/PlugIns/SeafFileProviderActionsUI.appex"
+          fi
+
           # Ad-hoc sign any embedded frameworks or dylibs first
           if [ -d "$STAGED_APP/Frameworks" ]; then
             find "$STAGED_APP/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -print0 | \
@@ -105,20 +177,21 @@ jobs:
           fi
 
           # Expand Xcode variables in each .entitlements file and ad-hoc sign inner-to-outer
-          # so re-signing tools (SideStore, AltStore, Sideloadly, zsign, TrollStore) read
+          # so re-signing tools (BariStore, SideStore, AltStore, Sideloadly, zsign) read
           # the exact App Groups and Keychain entitlements from LC_CODE_SIGNATURE.
-          python3 - "$STAGED_APP" "$STAGE_DIR/entitlements" <<'PY'
+          python3 - "$STAGED_APP" "$STAGE_DIR/entitlements" "${FILE_PROVIDER_ONLY}" <<'PY'
           import os, plistlib, subprocess, sys
 
           staged_app = sys.argv[1]
           out_dir = sys.argv[2]
+          fp_only = sys.argv[3].lower() == "true"
 
           entitlement_map = [
-              (os.path.join(staged_app, "PlugIns", "SeafFileProvider.appex"), "SeafFileProvider/SeafFileProvider.entitlements"),
-              (os.path.join(staged_app, "PlugIns", "SeafAction.appex"), "SeafAction/SeafAction.entitlements"),
-              (os.path.join(staged_app, "PlugIns", "SeafShare.appex"), "SeafShare/SeafShare.entitlements"),
-              (os.path.join(staged_app, "PlugIns", "SeafFileProviderActionsUI.appex"), None),
-              (staged_app, "seafile/seafile.entitlements"),
+              (os.path.join(staged_app, "PlugIns", "SeafFileProvider.appex"), "SeafFileProvider/SeafFileProvider.entitlements", True),
+              (os.path.join(staged_app, "PlugIns", "SeafAction.appex"), "SeafAction/SeafAction.entitlements", not fp_only),
+              (os.path.join(staged_app, "PlugIns", "SeafShare.appex"), "SeafShare/SeafShare.entitlements", not fp_only),
+              (os.path.join(staged_app, "PlugIns", "SeafFileProviderActionsUI.appex"), None, not fp_only),
+              (staged_app, "seafile/seafile.entitlements", True),
           ]
 
           def expand_value(val, bundle_id):
@@ -134,9 +207,12 @@ jobs:
                   return {k: expand_value(v, bundle_id) for k, v in val.items()}
               return val
 
-          for bundle_path, src_ent in entitlement_map:
+          for bundle_path, src_ent, required in entitlement_map:
               if not os.path.isdir(bundle_path):
-                  raise SystemExit(f"Missing expected bundle: {bundle_path}")
+                  if required:
+                      raise SystemExit(f"Missing expected bundle: {bundle_path}")
+                  print(f"Skipping removed optional bundle: {bundle_path}")
+                  continue
               info_path = os.path.join(bundle_path, "Info.plist")
               with open(info_path, "rb") as f:
                   info = plistlib.load(f)
@@ -158,52 +234,85 @@ jobs:
           PY
 
       - name: Verify embedded extensions and entitlements
+        env:
+          TEAM_ID: ${{ inputs.app_group_team_id }}
+          FILE_PROVIDER_ONLY: ${{ inputs.file_provider_only }}
         run: |
           set -euo pipefail
           STAGED_APP=$(find build/ipa-stage/Payload -maxdepth 1 -name '*.app' | head -n1)
+          EXPECTED_GROUP="group.com.seafile.seafilePro"
+          if [ -n "$TEAM_ID" ]; then
+            EXPECTED_GROUP="group.com.seafile.seafilePro.${TEAM_ID}"
+          fi
+          echo "Expected App Group: $EXPECTED_GROUP"
+
+          echo "=== Main App Display Name ==="
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" "$STAGED_APP/Info.plist" || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleName" "$STAGED_APP/Info.plist" || true
+
           echo "=== PlugIns ==="
           ls -la "$STAGED_APP/PlugIns"
 
-          for ext in SeafFileProvider.appex SeafFileProviderActionsUI.appex SeafAction.appex SeafShare.appex; do
-            test -d "$STAGED_APP/PlugIns/$ext"
-          done
+          test -d "$STAGED_APP/PlugIns/SeafFileProvider.appex"
+          if [ "${FILE_PROVIDER_ONLY}" != "true" ]; then
+            for ext in SeafFileProviderActionsUI.appex SeafAction.appex SeafShare.appex; do
+              test -d "$STAGED_APP/PlugIns/$ext"
+            done
+          fi
 
           echo "=== SeafFileProvider Info.plist ==="
           plutil -p "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist"
           /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionPointIdentifier" \
             "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qx "com.apple.fileprovider-nonui"
           /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionFileProviderDocumentGroup" \
-            "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qx "group.com.seafile.seafilePro"
+            "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qx "$EXPECTED_GROUP"
           /usr/libexec/PlistBuddy -c "Print :NSExtension:NSExtensionFileProviderSupportsEnumeration" \
             "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist" | grep -qix "true"
 
           echo "=== Embedded Entitlements Check ==="
-          for target in \
-            "$STAGED_APP" \
-            "$STAGED_APP/PlugIns/SeafFileProvider.appex" \
-            "$STAGED_APP/PlugIns/SeafAction.appex" \
-            "$STAGED_APP/PlugIns/SeafShare.appex"; do
+          TARGETS=("$STAGED_APP" "$STAGED_APP/PlugIns/SeafFileProvider.appex")
+          if [ "${FILE_PROVIDER_ONLY}" != "true" ]; then
+            TARGETS+=("$STAGED_APP/PlugIns/SeafAction.appex" "$STAGED_APP/PlugIns/SeafShare.appex")
+          fi
+          for target in "${TARGETS[@]}"; do
             echo "--- $target ---"
             ENT=$(codesign -d --entitlements - --xml "$target" 2>/dev/null)
             echo "$ENT"
-            echo "$ENT" | grep -q "group.com.seafile.seafilePro"
+            echo "$ENT" | grep -q "$EXPECTED_GROUP"
           done
 
+          echo "=== Compiled Binary App Group String Check ==="
+          APP_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$STAGED_APP/Info.plist")
+          FP_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist")
+          strings "$STAGED_APP/$APP_EXEC" | grep -Fxq "$EXPECTED_GROUP"
+          strings "$STAGED_APP/PlugIns/SeafFileProvider.appex/$FP_EXEC" | grep -Fxq "$EXPECTED_GROUP"
+          echo "Verified compiled binaries reference $EXPECTED_GROUP"
+
       - name: Package Unsigned IPA
+        id: pkg
+        env:
+          TEAM_ID: ${{ inputs.app_group_team_id }}
+          FILE_PROVIDER_ONLY: ${{ inputs.file_provider_only }}
         run: |
           set -euo pipefail
           STAGED_APP=$(find build/ipa-stage/Payload -maxdepth 1 -name '*.app' | head -n1)
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$STAGED_APP/Info.plist" 2>/dev/null || echo "dev")
           SHORT_SHA=$(git rev-parse --short HEAD)
-          IPA_NAME="SeafilePro-${VERSION}-${SHORT_SHA}-unsigned.ipa"
-          (cd build/ipa-stage && zip -qry "../../dist/${IPA_NAME}" Payload)
-          cp "dist/${IPA_NAME}" dist/SeafilePro-unsigned.ipa
+          if [ -n "$TEAM_ID" ]; then
+            OUT_NAME="SeafilePro-BariStore-${TEAM_ID}.ipa"
+            ARTIFACT_NAME="SeafilePro-BariStore-${TEAM_ID}"
+          else
+            OUT_NAME="SeafilePro-unsigned.ipa"
+            ARTIFACT_NAME="SeafilePro-unsigned-ipa"
+          fi
+          (cd build/ipa-stage && zip -qry "../../dist/${OUT_NAME}" Payload)
           ls -lh dist/
-          echo "ipa_name=${IPA_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ipa_path=dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SeafilePro-unsigned-ipa
-          path: dist/SeafilePro-unsigned.ipa
+          name: ${{ steps.pkg.outputs.artifact_name }}
+          path: ${{ steps.pkg.outputs.ipa_path }}
           retention-days: 30
