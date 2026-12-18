@@ -284,9 +284,16 @@ jobs:
           echo "=== Compiled Binary App Group String Check ==="
           APP_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$STAGED_APP/Info.plist")
           FP_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$STAGED_APP/PlugIns/SeafFileProvider.appex/Info.plist")
-          strings "$STAGED_APP/$APP_EXEC" | grep -Fxq "$EXPECTED_GROUP"
-          strings "$STAGED_APP/PlugIns/SeafFileProvider.appex/$FP_EXEC" | grep -Fxq "$EXPECTED_GROUP"
-          echo "Verified compiled binaries reference $EXPECTED_GROUP"
+          python3 - "$EXPECTED_GROUP" "$STAGED_APP/$APP_EXEC" "$STAGED_APP/PlugIns/SeafFileProvider.appex/$FP_EXEC" <<'PY'
+          import sys
+          needle = sys.argv[1].encode("utf-8") + b"\x00"
+          for path in sys.argv[2:]:
+              with open(path, "rb") as f:
+                  data = f.read()
+              if needle not in data:
+                  raise SystemExit(f"Expected string {sys.argv[1]!r} not found in {path}")
+              print(f"OK: found {sys.argv[1]} in {path}")
+          PY
 
       - name: Package Unsigned IPA
         id: pkg
